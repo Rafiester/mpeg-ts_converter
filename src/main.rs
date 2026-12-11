@@ -3,6 +3,7 @@
 mod diagnostics;
 mod pipeline;
 
+use diagnostics::{build_consolidated_diagnostics_report, export_diagnostics_zip};
 use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke, Vec2};
 use pipeline::{
     detect_encoders, detect_tools, format_bytes, format_clock, probe_source, rebuild,
@@ -11,6 +12,7 @@ use pipeline::{
 };
 use std::{
     collections::VecDeque,
+    fs,
     path::{Path, PathBuf},
     process::Command,
     sync::{
@@ -19,7 +21,7 @@ use std::{
         Arc,
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const ACCENT_RED: Color32 = Color32::from_rgb(220, 38, 38); // #DC2626
@@ -34,6 +36,9 @@ const BG_ERR: Color32 = Color32::from_rgb(255, 235, 230);
 const TEXT_ERR: Color32 = Color32::from_rgb(222, 53, 11);
 const BG_OK: Color32 = Color32::from_rgb(227, 252, 239);
 const TEXT_OK: Color32 = Color32::from_rgb(0, 102, 68);
+
+const MAX_VISIBLE_LOG_LINES: usize = 400;
+const MAX_CLIPBOARD_BYTES: usize = 8 * 1024 * 1024; // 8 MB safe clipboard cap
 
 const SPEED_OPTIONS: [(f64, &str); 7] = [
     (1.00, "1.00×"),
@@ -60,8 +65,8 @@ const FPS_OPTIONS: [(&str, &str); 9] = [
 fn main() -> eframe::Result<()> {
     let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([720.0, 740.0])
-            .with_min_inner_size([620.0, 640.0]),
+            .with_inner_size([740.0, 760.0])
+            .with_min_inner_size([520.0, 480.0]),
         ..Default::default()
     };
     eframe::run_native(
@@ -119,7 +124,22 @@ struct App {
     progress: Option<ProgressUpdate>,
     completion: Option<CompletionInfo>,
     error_message: Option<String>,
-    logs: VecDeque<String>,
+
+    // Bounded visible log buffer + complete on-disk log tracking
+    log_lines: VecDeque<String>,
+    visible_log_text: String,
+    total_log_lines: usize,
+    full_log_path: Option<PathBuf>,
+    last_command: Option<String>,
+    last_version: Option<String>,
+    last_filter_graph: Option<String>,
+    last_diag_dir: Option<PathBuf>,
+
+    log_word_wrap: bool,
+    log_auto_scroll: bool,
+    log_expanded: bool,
+    action_feedback: Option<(String, bool, Instant)>,
+    zip_rx: Option<Receiver<Result<PathBuf, String>>>,
 
     worker_rx: Option<Receiver<WorkerEvent>>,
     cancel: Arc<AtomicBool>,
@@ -166,11 +186,212 @@ impl App {
             progress: None,
             completion: None,
             error_message: None,
-            logs: VecDeque::new(),
+            log_lines: VecDeque::new(),
+            visible_log_text: String::new(),
+            total_log_lines: 0,
+            full_log_path: None,
+            last_command: None,
+            last_version: None,
+            last_filter_graph: None,
+            last_diag_dir: None,
+            log_word_wrap: true,
+            log_auto_scroll: true,
+            log_expanded: false,
+            action_feedback: None,
+            zip_rx: None,
             worker_rx: None,
             cancel: Arc::new(AtomicBool::new(false)),
             close_pending: false,
         }
+    }
+
+    fn set_feedback(&mut self, msg: impl Into<String>, is_error: bool) {
+        self.action_feedback = Some((msg.into(), is_error, Instant::now()));
+    }
+
+    fn settings_summary(&self) -> String {
+        format!(
+            "{} | {}={} | FPS={} | Speed={:.2}x | AudioSync={} | PreservePitch={} | DetailedSyncDiagnostics={}",
+            self.encoder.label(),
+            if self.encoder == Encoder::Nvidia { "CQ" } else { "CRF" },
+            self.quality,
+            self.fps,
+            self.speed,
+            self.audio_sync,
+            self.preserve_pitch,
+            self.detailed_diagnostics
+        )
+    }
+
+    fn rebuild_visible_log_text(&mut self) {
+        self.visible_log_text.clear();
+        for (i, line) in self.log_lines.iter().enumerate() {
+            if i > 0 {
+                self.visible_log_text.push('\n');
+            }
+            self.visible_log_text.push_str(line);
+        }
+    }
+
+    fn read_complete_log(&self) -> Result<String, String> {
+        if let Some(path) = &self.full_log_path {
+            if path.is_file() {
+                let meta = fs::metadata(path).map_err(|e| e.to_string())?;
+                if meta.len() as usize > MAX_CLIPBOARD_BYTES {
+                    return Err(format!(
+                        "Complete log is {} (exceeds {} MB clipboard limit). Use 'Save Logs' instead.",
+                        format_bytes(meta.len()),
+                        MAX_CLIPBOARD_BYTES / (1024 * 1024)
+                    ));
+                }
+                return fs::read_to_string(path)
+                    .map_err(|e| format!("Failed to read log file: {e}"));
+            }
+        }
+        Ok(self.visible_log_text.clone())
+    }
+
+    fn copy_all_logs(&mut self, ctx: &egui::Context) {
+        match self.read_complete_log() {
+            Ok(text) if text.is_empty() => {
+                self.set_feedback("No log entries to copy.", false);
+            }
+            Ok(text) => {
+                if text.len() > MAX_CLIPBOARD_BYTES {
+                    self.set_feedback(
+                        "Log exceeds 8 MB clipboard limit. Use 'Save Logs' instead.",
+                        true,
+                    );
+                } else {
+                    ctx.copy_text(text);
+                    self.set_feedback(
+                        format!(
+                            "Copied complete log ({} lines) to clipboard.",
+                            self.total_log_lines
+                        ),
+                        false,
+                    );
+                }
+            }
+            Err(e) => self.set_feedback(e, true),
+        }
+    }
+
+    fn save_logs_to_file(&mut self) {
+        let Some(dest) = rfd::FileDialog::new()
+            .add_filter("Text Log", &["txt", "log"])
+            .set_file_name("ts-rebuild-log.txt")
+            .save_file()
+        else {
+            return;
+        };
+
+        let res = if let Some(src) = &self.full_log_path {
+            if src.is_file() {
+                fs::copy(src, &dest).map(|_| ()).map_err(|e| e.to_string())
+            } else {
+                fs::write(&dest, &self.visible_log_text).map_err(|e| e.to_string())
+            }
+        } else {
+            fs::write(&dest, &self.visible_log_text).map_err(|e| e.to_string())
+        };
+
+        match res {
+            Ok(()) => self.set_feedback(format!("Saved logs to {}", dest.display()), false),
+            Err(e) => self.set_feedback(format!("Failed to save logs: {e}"), true),
+        }
+    }
+
+    fn build_diagnostics_text(&self) -> String {
+        let src_summary = self.source_info.as_ref().map(|s| s.summary(self.speed));
+        let comp_summary = self.completion.as_ref().map(|c| c.summary.as_str());
+        let warning = self.completion.as_ref().and_then(|c| c.warning.as_deref());
+        let diag_dir = self
+            .completion
+            .as_ref()
+            .and_then(|c| c.diagnostics_dir.as_deref())
+            .or(self.last_diag_dir.as_deref());
+        let full_log = self
+            .completion
+            .as_ref()
+            .map(|c| c.full_log_path.as_path())
+            .or(self.full_log_path.as_deref());
+        let cmd = self
+            .completion
+            .as_ref()
+            .map(|c| c.ffmpeg_command.as_str())
+            .or(self.last_command.as_deref());
+        let ver = self
+            .completion
+            .as_ref()
+            .map(|c| c.ffmpeg_version.as_str())
+            .or(self.last_version.as_deref());
+        let fg = self
+            .completion
+            .as_ref()
+            .map(|c| c.filter_graph.as_str())
+            .or(self.last_filter_graph.as_deref());
+
+        build_consolidated_diagnostics_report(
+            self.input.as_deref(),
+            self.output.as_deref(),
+            &self.settings_summary(),
+            &self.status,
+            src_summary.as_deref(),
+            cmd,
+            ver,
+            fg,
+            comp_summary,
+            warning,
+            self.error_message.as_deref(),
+            diag_dir,
+            full_log,
+        )
+    }
+
+    fn copy_diagnostics(&mut self, ctx: &egui::Context) {
+        let report = self.build_diagnostics_text();
+        if report.len() > MAX_CLIPBOARD_BYTES {
+            self.set_feedback(
+                "Consolidated diagnostics exceed 8 MB clipboard limit. Use 'Export Diagnostics ZIP' instead.",
+                true,
+            );
+            return;
+        }
+        ctx.copy_text(report);
+        self.set_feedback("Copied consolidated diagnostics to clipboard.", false);
+    }
+
+    fn export_zip(&mut self) {
+        let Some(dest) = rfd::FileDialog::new()
+            .add_filter("ZIP Archive", &["zip"])
+            .set_file_name("ts-rebuild-diagnostics.zip")
+            .save_file()
+        else {
+            return;
+        };
+
+        let diag_dir = self
+            .completion
+            .as_ref()
+            .and_then(|c| c.diagnostics_dir.clone())
+            .or_else(|| self.last_diag_dir.clone());
+        let full_log = self
+            .completion
+            .as_ref()
+            .map(|c| c.full_log_path.clone())
+            .or_else(|| self.full_log_path.clone());
+        let report = self.build_diagnostics_text();
+
+        let (tx, rx) = mpsc::channel();
+        self.zip_rx = Some(rx);
+        self.set_feedback("Packaging diagnostics ZIP…", false);
+        thread::spawn(move || {
+            let res =
+                export_diagnostics_zip(diag_dir.as_deref(), full_log.as_deref(), &report, &dest)
+                    .map(|_| dest);
+            let _ = tx.send(res);
+        });
     }
 
     fn refresh_tools(&mut self) {
@@ -249,9 +470,18 @@ impl App {
             ffprobe_path: ffprobe,
         };
 
-        self.logs.clear();
+        self.log_lines.clear();
+        self.visible_log_text.clear();
+        self.total_log_lines = 0;
+        self.full_log_path = None;
+        self.last_command = None;
+        self.last_version = None;
+        self.last_filter_graph = None;
+        self.last_diag_dir = None;
         self.completion = None;
         self.error_message = None;
+        self.log_auto_scroll = true;
+
         self.progress = Some(ProgressUpdate {
             fraction: 0.0,
             processed_secs: 0.0,
@@ -263,9 +493,9 @@ impl App {
             elapsed_secs: 0.0,
             eta_secs: None,
             output_bytes: 0,
-            status_text: "Starting…".into(),
+            status_text: "Converting".into(),
         });
-        self.status = "Working…".into();
+        self.status = "Converting".into();
         self.cancel = Arc::new(AtomicBool::new(false));
 
         let (tx, rx) = mpsc::channel();
@@ -298,15 +528,47 @@ impl App {
             }
         }
 
+        if let Some(rx) = &self.zip_rx {
+            if let Ok(res) = rx.try_recv() {
+                self.zip_rx = None;
+                match res {
+                    Ok(p) => self.set_feedback(format!("Exported ZIP to {}", p.display()), false),
+                    Err(e) => self.set_feedback(e, true),
+                }
+            }
+        }
+
         if let Some(rx) = &self.worker_rx {
             let events: Vec<_> = rx.try_iter().collect();
+            let mut log_dirty = false;
             for ev in events {
                 match ev {
                     WorkerEvent::Info(line) => {
-                        if self.logs.len() >= 150 {
-                            self.logs.pop_front();
+                        self.total_log_lines += 1;
+                        if self.log_lines.len() >= MAX_VISIBLE_LOG_LINES {
+                            self.log_lines.pop_front();
                         }
-                        self.logs.push_back(line);
+                        self.log_lines.push_back(line);
+                        log_dirty = true;
+                    }
+                    WorkerEvent::LogFile(path) => {
+                        if let Some(parent) = path.parent() {
+                            if parent.file_name().is_some()
+                                && path.file_name().is_some_and(|n| n == "ffmpeg_stderr.log")
+                            {
+                                self.last_diag_dir = Some(parent.to_path_buf());
+                            }
+                        }
+                        self.full_log_path = Some(path);
+                    }
+                    WorkerEvent::CommandInfo {
+                        command,
+                        version,
+                        filter_graph,
+                    } => {
+                        self.last_command = Some(command);
+                        self.last_version = Some(version);
+                        self.last_filter_graph = Some(filter_graph);
                     }
                     WorkerEvent::Progress(p) => {
                         self.status = p.status_text.clone();
@@ -316,10 +578,20 @@ impl App {
                         self.worker_rx = None;
                         match res {
                             Ok(info) => {
-                                self.status = "Completed".into();
+                                let has_warning = info.warning.is_some();
+                                let final_status = if has_warning {
+                                    "Completed with warning"
+                                } else {
+                                    "Completed"
+                                };
+                                self.status = final_status.into();
                                 if let Some(p) = &mut self.progress {
                                     p.fraction = 1.0;
-                                    p.status_text = "Completed".into();
+                                    p.status_text = final_status.into();
+                                }
+                                self.full_log_path = Some(info.full_log_path.clone());
+                                if let Some(d) = &info.diagnostics_dir {
+                                    self.last_diag_dir = Some(d.clone());
                                 }
                                 self.completion = Some(info);
                                 self.error_message = None;
@@ -335,6 +607,136 @@ impl App {
                         }
                     }
                 }
+            }
+            if log_dirty {
+                self.rebuild_visible_log_text();
+            }
+        }
+    }
+
+    fn render_log_toolbar(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        in_expanded_window: bool,
+    ) {
+        ui.horizontal_wrapped(|ui| {
+            let has_logs = !self.visible_log_text.is_empty() || self.full_log_path.is_some();
+            if ui
+                .add_enabled(has_logs, egui::Button::new("Copy All"))
+                .clicked()
+            {
+                self.copy_all_logs(ctx);
+            }
+            if ui
+                .add_enabled(has_logs, egui::Button::new("Save Logs"))
+                .clicked()
+            {
+                self.save_logs_to_file();
+            }
+
+            let diag_dir = self
+                .completion
+                .as_ref()
+                .and_then(|c| c.diagnostics_dir.clone())
+                .or_else(|| self.last_diag_dir.clone());
+            if ui
+                .add_enabled(diag_dir.is_some(), egui::Button::new("Open Logs Folder"))
+                .clicked()
+            {
+                if let Some(d) = &diag_dir {
+                    open_folder(d);
+                }
+            }
+
+            if ui.button("Copy Diagnostics").clicked() {
+                self.copy_diagnostics(ctx);
+            }
+
+            let can_zip = self.zip_rx.is_none() && (diag_dir.is_some() || has_logs);
+            if ui
+                .add_enabled(can_zip, egui::Button::new("Export Diagnostics ZIP"))
+                .clicked()
+            {
+                self.export_zip();
+            }
+
+            ui.checkbox(&mut self.log_word_wrap, "Word Wrap");
+            ui.checkbox(&mut self.log_auto_scroll, "Auto Scroll");
+
+            if !in_expanded_window && ui.button("Expand").clicked() {
+                self.log_expanded = !self.log_expanded;
+            }
+        });
+
+        if let Some((msg, is_err, when)) = &self.action_feedback {
+            if when.elapsed() < Duration::from_secs(4) {
+                ui.label(RichText::new(msg).size(11.5).color(if *is_err {
+                    TEXT_ERR
+                } else {
+                    TEXT_OK
+                }));
+            } else {
+                self.action_feedback = None;
+            }
+        }
+
+        if self.total_log_lines > self.log_lines.len() {
+            ui.label(
+                RichText::new(format!(
+                    "Showing latest {} of {} lines in viewer (complete log streamed to disk; Copy All / Save Logs use full log).",
+                    self.log_lines.len(),
+                    self.total_log_lines
+                ))
+                .size(11.5)
+                .color(TEXT_MUTED),
+            );
+        }
+    }
+
+    fn render_log_viewer(&mut self, ui: &mut egui::Ui, id_salt: &str, max_height: f32) {
+        let mut read_only_slice: &str = self.visible_log_text.as_str();
+        let word_wrap = self.log_word_wrap;
+
+        let scroll = if word_wrap {
+            egui::ScrollArea::vertical()
+        } else {
+            egui::ScrollArea::both()
+        }
+        .id_salt(id_salt)
+        .max_height(max_height)
+        .auto_shrink([false, false])
+        .stick_to_bottom(self.log_auto_scroll);
+
+        let out = scroll.show(ui, |ui| {
+            let mut no_wrap_layouter = |ui: &egui::Ui, text: &str, _wrap_width: f32| {
+                let mut job = egui::text::LayoutJob::simple(
+                    text.to_owned(),
+                    egui::TextStyle::Monospace.resolve(ui.style()),
+                    TEXT_PRIMARY,
+                    f32::INFINITY,
+                );
+                job.wrap.max_width = f32::INFINITY;
+                ui.fonts(|f| f.layout_job(job))
+            };
+
+            let mut edit = egui::TextEdit::multiline(&mut read_only_slice)
+                .font(egui::TextStyle::Monospace)
+                .desired_width(if word_wrap { f32::INFINITY } else { 2000.0 })
+                .desired_rows(10);
+
+            if !word_wrap {
+                edit = edit.layouter(&mut no_wrap_layouter);
+            }
+
+            ui.add(edit)
+        });
+
+        // Disable auto-scroll if the user manually scrolls upward inside the log viewer
+        if self.log_auto_scroll && out.inner.hovered() {
+            let scrolled_up = ui.input(|i| i.raw_scroll_delta.y > 0.0);
+            if scrolled_up {
+                self.log_auto_scroll = false;
             }
         }
     }
@@ -360,7 +762,7 @@ impl eframe::App for App {
         if !busy && self.close_pending {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
-        if busy || self.probing {
+        if busy || self.probing || self.zip_rx.is_some() {
             ctx.request_repaint_after(Duration::from_millis(120));
         }
 
@@ -381,402 +783,468 @@ impl eframe::App for App {
         let hovering_file = !busy && ctx.input(|i| !i.raw.hovered_files.is_empty());
 
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(BG_PAGE).inner_margin(Margin::same(16)))
+            .frame(egui::Frame::new().fill(BG_PAGE).inner_margin(Margin::same(14)))
             .show(ctx, |ui| {
-                ui.spacing_mut().item_spacing = Vec2::new(10.0, 10.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("main_window_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.spacing_mut().item_spacing = Vec2::new(10.0, 10.0);
 
-                // Header
-                ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        ui.label(
-                            RichText::new("TS Rebuild")
-                                .size(22.0)
-                                .strong()
-                                .color(TEXT_PRIMARY),
-                        );
-                        ui.label(
-                            RichText::new(
-                                "Re-encode MPEG-TS & MP4 recordings into editing-ready CFR MP4",
-                            )
-                            .size(12.5)
-                            .color(TEXT_MUTED),
-                        );
-                    });
-                });
-
-                // Dependency banner / manual selector
-                if !self.tools_ready() {
-                    banner(
-                        ui,
-                        BG_ERR,
-                        TEXT_ERR,
-                        "FFmpeg and FFprobe are required. Place them next to ts-rebuild.exe, in a bin/ folder, on PATH, or select them below.",
-                    );
-                }
-
-                // Source & Output Card
-                card_frame(ui, |ui| {
-                    ui.add_enabled_ui(!busy, |ui| {
+                        // Header
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new("Source & Output").strong().size(13.5));
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.vertical(|ui| {
                                 ui.label(
-                                    RichText::new("Supports .ts, .mts, .m2ts, .mp4 (drag & drop)")
-                                        .size(11.5)
-                                        .color(TEXT_MUTED),
+                                    RichText::new("TS Rebuild")
+                                        .size(22.0)
+                                        .strong()
+                                        .color(TEXT_PRIMARY),
+                                );
+                                ui.label(
+                                    RichText::new(
+                                        "Re-encode MPEG-TS & MP4 recordings into editing-ready CFR MP4",
+                                    )
+                                    .size(12.5)
+                                    .color(TEXT_MUTED),
                                 );
                             });
                         });
 
-                        ui.horizontal(|ui| {
-                            if ui.button("Browse file…").clicked() {
-                                if let Some(p) = rfd::FileDialog::new()
-                                    .add_filter("Video", &["ts", "mts", "m2ts", "mp4"])
-                                    .pick_file()
-                                {
-                                    self.select_input(p);
-                                }
-                            }
-                            let input_text = self
-                                .input
-                                .as_ref()
-                                .map(|p| p.display().to_string())
-                                .unwrap_or_else(|| "Drop a recording here or click Browse file…".into());
-                            ui.add(
-                                egui::Label::new(RichText::new(input_text).color(
-                                    if self.input.is_some() {
-                                        TEXT_PRIMARY
-                                    } else {
-                                        TEXT_MUTED
-                                    },
-                                ))
-                                .truncate(),
+                        // Dependency banner / manual selector
+                        if !self.tools_ready() {
+                            banner(
+                                ui,
+                                BG_ERR,
+                                TEXT_ERR,
+                                "FFmpeg and FFprobe are required. Place them next to ts-rebuild.exe, in a bin/ folder, on PATH, or select them below.",
                             );
-                        });
-
-                        if self.probing {
-                            ui.label(RichText::new("Inspecting source metadata…").size(12.0).color(TEXT_MUTED));
-                        } else if let Some(info) = &self.source_info {
-                            ui.label(
-                                RichText::new(info.summary(self.speed))
-                                    .size(12.0)
-                                    .color(TEXT_MUTED),
-                            );
-                        } else if let Some(err) = &self.probe_error {
-                            ui.label(RichText::new(err).size(12.0).color(TEXT_ERR));
                         }
 
-                        ui.horizontal(|ui| {
-                            if ui.button("Save as…").clicked() {
-                                let mut dialog = rfd::FileDialog::new().add_filter("MP4", &["mp4"]);
-                                if let Some(p) = &self.output {
-                                    if let Some(parent) = p.parent() {
-                                        dialog = dialog.set_directory(parent);
-                                    }
-                                    if let Some(name) = p.file_name() {
-                                        dialog = dialog.set_file_name(name.to_string_lossy().as_ref());
-                                    }
-                                }
-                                if let Some(mut p) = dialog.save_file() {
-                                    p.set_extension("mp4");
-                                    self.output = Some(p);
-                                }
-                            }
-                            let out_text = self
-                                .output
-                                .as_ref()
-                                .map(|p| p.display().to_string())
-                                .unwrap_or_else(|| "Output path will be suggested from source".into());
-                            ui.add(
-                                egui::Label::new(RichText::new(out_text).color(
-                                    if self.output.is_some() {
-                                        TEXT_PRIMARY
-                                    } else {
-                                        TEXT_MUTED
-                                    },
-                                ))
-                                .truncate(),
-                            );
-                        });
-                    });
-                });
-
-                // Encoding Settings Card
-                card_frame(ui, |ui| {
-                    ui.add_enabled_ui(!busy, |ui| {
-                        ui.label(RichText::new("Rebuild Settings").strong().size(13.5));
-
-                        egui::Grid::new("settings_grid")
-                            .num_columns(2)
-                            .spacing([16.0, 8.0])
-                            .show(ui, |ui| {
-                                ui.label("Encoder");
-                                ui.horizontal(|ui| {
-                                    let nv_label = if self.encoder_support.nvenc {
-                                        "NVIDIA NVENC (detected)"
-                                    } else {
-                                        "NVIDIA NVENC (not detected)"
-                                    };
-                                    let cpu_label = if self.encoder_support.libx264 {
-                                        "CPU libx264 (detected)"
-                                    } else {
-                                        "CPU libx264"
-                                    };
-                                    ui.selectable_value(&mut self.encoder, Encoder::Nvidia, nv_label);
-                                    ui.selectable_value(&mut self.encoder, Encoder::Cpu, cpu_label);
-                                });
-                                ui.end_row();
-
-                                ui.label(if self.encoder == Encoder::Nvidia {
-                                    "Quality (CQ)"
-                                } else {
-                                    "Quality (CRF)"
-                                });
-                                ui.horizontal(|ui| {
-                                    ui.add(egui::Slider::new(&mut self.quality, 14..=28));
-                                    let preset_hint = if self.encoder == Encoder::Nvidia {
-                                        "Preset P5 · Lower = higher quality"
-                                    } else {
-                                        "Preset Fast · Lower = higher quality"
-                                    };
-                                    ui.label(RichText::new(preset_hint).size(11.5).color(TEXT_MUTED));
-                                });
-                                ui.end_row();
-
-                                ui.label("Frame rate");
-                                ui.horizontal(|ui| {
-                                    let selected_label = FPS_OPTIONS
-                                        .iter()
-                                        .find(|(v, _)| *v == self.fps)
-                                        .map(|(_, l)| *l)
-                                        .unwrap_or(&self.fps);
-                                    egui::ComboBox::from_id_salt("fps_combo")
-                                        .selected_text(selected_label)
-                                        .show_ui(ui, |ui| {
-                                            for (val, label) in FPS_OPTIONS {
-                                                ui.selectable_value(&mut self.fps, val.to_owned(), label);
-                                            }
-                                        });
-                                    ui.label(RichText::new("Constant FPS (original resolution)").size(11.5).color(TEXT_MUTED));
-                                });
-                                ui.end_row();
-
-                                ui.label("Playback speed");
-                                ui.horizontal(|ui| {
-                                    let speed_label = SPEED_OPTIONS
-                                        .iter()
-                                        .find(|(v, _)| (*v - self.speed).abs() < 0.001)
-                                        .map(|(_, l)| *l)
-                                        .unwrap_or("1.00×");
-                                    egui::ComboBox::from_id_salt("speed_combo")
-                                        .selected_text(speed_label)
-                                        .show_ui(ui, |ui| {
-                                            for (val, label) in SPEED_OPTIONS {
-                                                ui.selectable_value(&mut self.speed, val, label);
-                                            }
-                                        });
-                                    ui.checkbox(&mut self.audio_sync, "Audio sync");
-                                    ui.checkbox(&mut self.preserve_pitch, "Preserve pitch");
-                                });
-                                ui.end_row();
-
-                                ui.label("Diagnostics");
-                                ui.horizontal(|ui| {
-                                    ui.checkbox(
-                                        &mut self.detailed_diagnostics,
-                                        "Detailed Sync Diagnostics",
-                                    );
+                        // Source & Output Card
+                        card_frame(ui, |ui| {
+                            ui.add_enabled_ui(!busy, |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(RichText::new("Source & Output").strong().size(13.5));
                                     ui.label(
-                                        RichText::new("Writes packet/timeline reports to logs/")
+                                        RichText::new("· Supports .ts, .mts, .m2ts, .mp4 (drag & drop)")
                                             .size(11.5)
                                             .color(TEXT_MUTED),
                                     );
                                 });
-                                ui.end_row();
+
+                                ui.horizontal(|ui| {
+                                    if ui.button("Browse file…").clicked() {
+                                        if let Some(p) = rfd::FileDialog::new()
+                                            .add_filter("Video", &["ts", "mts", "m2ts", "mp4"])
+                                            .pick_file()
+                                        {
+                                            self.select_input(p);
+                                        }
+                                    }
+                                    let input_text = self
+                                        .input
+                                        .as_ref()
+                                        .map(|p| p.display().to_string())
+                                        .unwrap_or_else(|| {
+                                            "Drop a recording here or click Browse file…".into()
+                                        });
+                                    ui.add(
+                                        egui::Label::new(RichText::new(input_text).color(
+                                            if self.input.is_some() {
+                                                TEXT_PRIMARY
+                                            } else {
+                                                TEXT_MUTED
+                                            },
+                                        ))
+                                        .truncate(),
+                                    );
+                                });
+
+                                if self.probing {
+                                    ui.label(
+                                        RichText::new("Inspecting source metadata…")
+                                            .size(12.0)
+                                            .color(TEXT_MUTED),
+                                    );
+                                } else if let Some(info) = &self.source_info {
+                                    ui.label(
+                                        RichText::new(info.summary(self.speed))
+                                            .size(12.0)
+                                            .color(TEXT_MUTED),
+                                    );
+                                } else if let Some(err) = &self.probe_error {
+                                    ui.label(RichText::new(err).size(12.0).color(TEXT_ERR));
+                                }
+
+                                ui.horizontal(|ui| {
+                                    if ui.button("Save as…").clicked() {
+                                        let mut dialog =
+                                            rfd::FileDialog::new().add_filter("MP4", &["mp4"]);
+                                        if let Some(p) = &self.output {
+                                            if let Some(parent) = p.parent() {
+                                                dialog = dialog.set_directory(parent);
+                                            }
+                                            if let Some(name) = p.file_name() {
+                                                dialog = dialog
+                                                    .set_file_name(name.to_string_lossy().as_ref());
+                                            }
+                                        }
+                                        if let Some(mut p) = dialog.save_file() {
+                                            p.set_extension("mp4");
+                                            self.output = Some(p);
+                                        }
+                                    }
+                                    let out_text = self
+                                        .output
+                                        .as_ref()
+                                        .map(|p| p.display().to_string())
+                                        .unwrap_or_else(|| {
+                                            "Output path will be suggested from source".into()
+                                        });
+                                    ui.add(
+                                        egui::Label::new(RichText::new(out_text).color(
+                                            if self.output.is_some() {
+                                                TEXT_PRIMARY
+                                            } else {
+                                                TEXT_MUTED
+                                            },
+                                        ))
+                                        .truncate(),
+                                    );
+                                });
                             });
-
-                        ui.label(
-                            RichText::new("H.264 YUV420P · AAC 48 kHz 192 kbps stereo · 1s GOP · MP4 faststart")
-                                .size(11.5)
-                                .color(TEXT_MUTED),
-                        );
-                    });
-                });
-
-                // Actions & Progress Card
-                card_frame(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        let can_start = !busy
-                            && self.tools_ready()
-                            && self.input.is_some()
-                            && self.output.is_some();
-
-                        let primary_btn = egui::Button::new(
-                            RichText::new("Rebuild MP4").color(Color32::WHITE).strong(),
-                        )
-                        .fill(if can_start {
-                            ACCENT_RED
-                        } else {
-                            Color32::from_rgb(200, 150, 150)
-                        })
-                        .min_size(Vec2::new(116.0, 30.0));
-
-                        if ui.add_enabled(can_start, primary_btn).clicked() {
-                            self.start_rebuild();
-                        }
-
-                        if ui
-                            .add_enabled(
-                                busy && !self.cancel.load(Ordering::Relaxed),
-                                egui::Button::new("Cancel").min_size(Vec2::new(76.0, 30.0)),
-                            )
-                            .clicked()
-                        {
-                            self.cancel.store(true, Ordering::Relaxed);
-                            self.status = "Cancelling…".into();
-                        }
-
-                        let can_open_folder = self.output.as_ref().is_some_and(|p| {
-                            p.parent().is_some_and(|dir| dir.is_dir())
                         });
-                        if ui
-                            .add_enabled(
-                                can_open_folder,
-                                egui::Button::new("Open output folder").min_size(Vec2::new(130.0, 30.0)),
-                            )
-                            .clicked()
-                        {
-                            if let Some(out) = &self.output {
-                                open_output_folder(out);
-                            }
-                        }
 
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.label(RichText::new(&self.status).strong().color(TEXT_PRIMARY));
-                        });
-                    });
+                        // Encoding Settings Card
+                        card_frame(ui, |ui| {
+                            ui.add_enabled_ui(!busy, |ui| {
+                                ui.label(RichText::new("Rebuild Settings").strong().size(13.5));
 
-                    let frac = self.progress.as_ref().map(|p| p.fraction).unwrap_or(0.0);
-                    ui.add(
-                        egui::ProgressBar::new(frac)
-                            .show_percentage()
-                            .fill(ACCENT_RED),
-                    );
+                                egui::Grid::new("settings_grid")
+                                    .num_columns(2)
+                                    .spacing([16.0, 8.0])
+                                    .show(ui, |ui| {
+                                        ui.label("Encoder");
+                                        ui.horizontal_wrapped(|ui| {
+                                            let nv_label = if self.encoder_support.nvenc {
+                                                "NVIDIA NVENC (detected)"
+                                            } else {
+                                                "NVIDIA NVENC (not detected)"
+                                            };
+                                            let cpu_label = if self.encoder_support.libx264 {
+                                                "CPU libx264 (detected)"
+                                            } else {
+                                                "CPU libx264"
+                                            };
+                                            ui.selectable_value(
+                                                &mut self.encoder,
+                                                Encoder::Nvidia,
+                                                nv_label,
+                                            );
+                                            ui.selectable_value(
+                                                &mut self.encoder,
+                                                Encoder::Cpu,
+                                                cpu_label,
+                                            );
+                                        });
+                                        ui.end_row();
 
-                    if let Some(p) = &self.progress {
-                        let exp = p
-                            .expected_secs
-                            .map(format_clock)
-                            .unwrap_or_else(|| "?".into());
-                        let eta = p
-                            .eta_secs
-                            .map(format_clock)
-                            .unwrap_or_else(|| "—".into());
-                        ui.label(
-                            RichText::new(format!(
-                                "Processed: {} / {}  ·  Speed: {}  ·  Elapsed: {}  ·  ETA: {}  ·  Size: {}",
-                                format_clock(p.processed_secs),
-                                exp,
-                                p.speed_text,
-                                format_clock(p.elapsed_secs),
-                                eta,
-                                format_bytes(p.output_bytes),
-                            ))
-                            .size(12.0)
-                            .color(TEXT_MUTED),
-                        );
-                    }
+                                        ui.label(if self.encoder == Encoder::Nvidia {
+                                            "Quality (CQ)"
+                                        } else {
+                                            "Quality (CRF)"
+                                        });
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.add(egui::Slider::new(&mut self.quality, 14..=28));
+                                            let preset_hint = if self.encoder == Encoder::Nvidia {
+                                                "Preset P5 · Lower = higher quality"
+                                            } else {
+                                                "Preset Fast · Lower = higher quality"
+                                            };
+                                            ui.label(
+                                                RichText::new(preset_hint)
+                                                    .size(11.5)
+                                                    .color(TEXT_MUTED),
+                                            );
+                                        });
+                                        ui.end_row();
 
-                    if let Some(done) = &self.completion {
-                        banner(
-                            ui,
-                            BG_OK,
-                            TEXT_OK,
-                            &format!("Saved {} — {}", done.output.display(), done.summary),
-                        );
-                        if let Some(warn) = &done.warning {
-                            banner(ui, BG_WARN, TEXT_WARN, warn);
-                        }
-                        if let Some(diag_dir) = &done.diagnostics_dir {
-                            ui.horizontal(|ui| {
+                                        ui.label("Frame rate");
+                                        ui.horizontal_wrapped(|ui| {
+                                            let selected_label = FPS_OPTIONS
+                                                .iter()
+                                                .find(|(v, _)| *v == self.fps)
+                                                .map(|(_, l)| *l)
+                                                .unwrap_or(&self.fps);
+                                            egui::ComboBox::from_id_salt("fps_combo")
+                                                .selected_text(selected_label)
+                                                .show_ui(ui, |ui| {
+                                                    for (val, label) in FPS_OPTIONS {
+                                                        ui.selectable_value(
+                                                            &mut self.fps,
+                                                            val.to_owned(),
+                                                            label,
+                                                        );
+                                                    }
+                                                });
+                                            ui.label(
+                                                RichText::new("Constant FPS (original resolution)")
+                                                    .size(11.5)
+                                                    .color(TEXT_MUTED),
+                                            );
+                                        });
+                                        ui.end_row();
+
+                                        ui.label("Playback speed");
+                                        ui.horizontal_wrapped(|ui| {
+                                            let speed_label = SPEED_OPTIONS
+                                                .iter()
+                                                .find(|(v, _)| (*v - self.speed).abs() < 0.001)
+                                                .map(|(_, l)| *l)
+                                                .unwrap_or("1.00×");
+                                            egui::ComboBox::from_id_salt("speed_combo")
+                                                .selected_text(speed_label)
+                                                .show_ui(ui, |ui| {
+                                                    for (val, label) in SPEED_OPTIONS {
+                                                        ui.selectable_value(
+                                                            &mut self.speed,
+                                                            val,
+                                                            label,
+                                                        );
+                                                    }
+                                                });
+                                            ui.checkbox(&mut self.audio_sync, "Audio sync");
+                                            ui.checkbox(&mut self.preserve_pitch, "Preserve pitch");
+                                        });
+                                        ui.end_row();
+
+                                        ui.label("Diagnostics");
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.checkbox(
+                                                &mut self.detailed_diagnostics,
+                                                "Detailed Sync Diagnostics",
+                                            );
+                                            ui.label(
+                                                RichText::new(
+                                                    "Writes packet/timeline reports to logs/",
+                                                )
+                                                .size(11.5)
+                                                .color(TEXT_MUTED),
+                                            );
+                                        });
+                                        ui.end_row();
+                                    });
+
                                 ui.label(
-                                    RichText::new(format!("Diagnostics saved: {}", diag_dir.display()))
-                                        .size(11.5)
-                                        .color(TEXT_MUTED),
+                                    RichText::new(
+                                        "H.264 YUV420P · AAC 48 kHz 192 kbps stereo · 1s GOP · MP4 faststart",
+                                    )
+                                    .size(11.5)
+                                    .color(TEXT_MUTED),
                                 );
-                                if ui.small_button("Open logs").clicked() {
-                                    open_folder(diag_dir);
-                                }
-                            });
-                        }
-                    }
-
-                    if let Some(err) = &self.error_message {
-                        banner(ui, BG_ERR, TEXT_ERR, err);
-                    }
-                });
-
-                // Dependencies & Logs
-                egui::CollapsingHeader::new("FFmpeg & FFprobe Dependencies")
-                    .default_open(!self.tools_ready())
-                    .show(ui, |ui| {
-                        ui.add_enabled_ui(!busy, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.label("ffmpeg:");
-                                let txt = self
-                                    .tools
-                                    .ffmpeg
-                                    .as_ref()
-                                    .map(|p| p.display().to_string())
-                                    .unwrap_or_else(|| "Missing".into());
-                                ui.label(RichText::new(txt).size(12.0).color(
-                                    if self.tools.ffmpeg.is_some() { TEXT_MUTED } else { TEXT_ERR }
-                                ));
-                                if ui.button("Select…").clicked() {
-                                    if let Some(p) = rfd::FileDialog::new()
-                                        .add_filter("Executable", &["exe"])
-                                        .pick_file()
-                                    {
-                                        self.manual_ffmpeg = Some(p);
-                                        self.refresh_tools();
-                                    }
-                                }
-                            });
-                            ui.horizontal(|ui| {
-                                ui.label("ffprobe:");
-                                let txt = self
-                                    .tools
-                                    .ffprobe
-                                    .as_ref()
-                                    .map(|p| p.display().to_string())
-                                    .unwrap_or_else(|| "Missing".into());
-                                ui.label(RichText::new(txt).size(12.0).color(
-                                    if self.tools.ffprobe.is_some() { TEXT_MUTED } else { TEXT_ERR }
-                                ));
-                                if ui.button("Select…").clicked() {
-                                    if let Some(p) = rfd::FileDialog::new()
-                                        .add_filter("Executable", &["exe"])
-                                        .pick_file()
-                                    {
-                                        self.manual_ffprobe = Some(p);
-                                        self.refresh_tools();
-                                    }
-                                }
                             });
                         });
-                    });
 
-                egui::CollapsingHeader::new("Conversion log").show(ui, |ui| {
-                    egui::ScrollArea::vertical()
-                        .max_height(130.0)
-                        .stick_to_bottom(true)
-                        .show(ui, |ui| {
-                            for line in &self.logs {
-                                ui.monospace(line);
+                        // Actions & Progress Card
+                        card_frame(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                let can_start = !busy
+                                    && self.tools_ready()
+                                    && self.input.is_some()
+                                    && self.output.is_some();
+
+                                let primary_btn = egui::Button::new(
+                                    RichText::new("Rebuild MP4").color(Color32::WHITE).strong(),
+                                )
+                                .fill(if can_start {
+                                    ACCENT_RED
+                                } else {
+                                    Color32::from_rgb(200, 150, 150)
+                                })
+                                .min_size(Vec2::new(116.0, 30.0));
+
+                                if ui.add_enabled(can_start, primary_btn).clicked() {
+                                    self.start_rebuild();
+                                }
+
+                                if ui
+                                    .add_enabled(
+                                        busy && !self.cancel.load(Ordering::Relaxed),
+                                        egui::Button::new("Cancel").min_size(Vec2::new(76.0, 30.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    self.cancel.store(true, Ordering::Relaxed);
+                                    self.status = "Cancelling…".into();
+                                }
+
+                                let can_open_folder = self
+                                    .output
+                                    .as_ref()
+                                    .is_some_and(|p| p.parent().is_some_and(|dir| dir.is_dir()));
+                                if ui
+                                    .add_enabled(
+                                        can_open_folder,
+                                        egui::Button::new("Open output folder")
+                                            .min_size(Vec2::new(130.0, 30.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    if let Some(out) = &self.output {
+                                        open_output_folder(out);
+                                    }
+                                }
+
+                                ui.label(RichText::new(&self.status).strong().color(TEXT_PRIMARY));
+                            });
+
+                            let frac = self.progress.as_ref().map(|p| p.fraction).unwrap_or(0.0);
+                            ui.add(
+                                egui::ProgressBar::new(frac)
+                                    .show_percentage()
+                                    .fill(ACCENT_RED),
+                            );
+
+                            if let Some(p) = &self.progress {
+                                let exp = p
+                                    .expected_secs
+                                    .map(format_clock)
+                                    .unwrap_or_else(|| "?".into());
+                                let eta = p
+                                    .eta_secs
+                                    .map(format_clock)
+                                    .unwrap_or_else(|| "—".into());
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Processed: {} / {}  ·  Speed: {}  ·  Elapsed: {}  ·  ETA: {}  ·  Size: {}",
+                                        format_clock(p.processed_secs),
+                                        exp,
+                                        p.speed_text,
+                                        format_clock(p.elapsed_secs),
+                                        eta,
+                                        format_bytes(p.output_bytes),
+                                    ))
+                                    .size(12.0)
+                                    .color(TEXT_MUTED),
+                                );
+                            }
+
+                            if let Some(done) = &self.completion {
+                                banner(
+                                    ui,
+                                    BG_OK,
+                                    TEXT_OK,
+                                    &format!("Saved {} — {}", done.output.display(), done.summary),
+                                );
+                                if let Some(warn) = &done.warning {
+                                    banner(ui, BG_WARN, TEXT_WARN, warn);
+                                }
+                                if let Some(diag_dir) = &done.diagnostics_dir {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "Diagnostics saved: {}",
+                                                diag_dir.display()
+                                            ))
+                                            .size(11.5)
+                                            .color(TEXT_MUTED),
+                                        );
+                                        if ui.small_button("Open logs").clicked() {
+                                            open_folder(diag_dir);
+                                        }
+                                    });
+                                }
+                            }
+
+                            if let Some(err) = &self.error_message {
+                                banner(ui, BG_ERR, TEXT_ERR, err);
                             }
                         });
-                });
+
+                        // Dependencies
+                        egui::CollapsingHeader::new("FFmpeg & FFprobe Dependencies")
+                            .default_open(!self.tools_ready())
+                            .show(ui, |ui| {
+                                ui.add_enabled_ui(!busy, |ui| {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label("ffmpeg:");
+                                        let txt = self
+                                            .tools
+                                            .ffmpeg
+                                            .as_ref()
+                                            .map(|p| p.display().to_string())
+                                            .unwrap_or_else(|| "Missing".into());
+                                        ui.label(RichText::new(txt).size(12.0).color(
+                                            if self.tools.ffmpeg.is_some() {
+                                                TEXT_MUTED
+                                            } else {
+                                                TEXT_ERR
+                                            },
+                                        ));
+                                        if ui.button("Select…").clicked() {
+                                            if let Some(p) = rfd::FileDialog::new()
+                                                .add_filter("Executable", &["exe"])
+                                                .pick_file()
+                                            {
+                                                self.manual_ffmpeg = Some(p);
+                                                self.refresh_tools();
+                                            }
+                                        }
+                                    });
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label("ffprobe:");
+                                        let txt = self
+                                            .tools
+                                            .ffprobe
+                                            .as_ref()
+                                            .map(|p| p.display().to_string())
+                                            .unwrap_or_else(|| "Missing".into());
+                                        ui.label(RichText::new(txt).size(12.0).color(
+                                            if self.tools.ffprobe.is_some() {
+                                                TEXT_MUTED
+                                            } else {
+                                                TEXT_ERR
+                                            },
+                                        ));
+                                        if ui.button("Select…").clicked() {
+                                            if let Some(p) = rfd::FileDialog::new()
+                                                .add_filter("Executable", &["exe"])
+                                                .pick_file()
+                                            {
+                                                self.manual_ffprobe = Some(p);
+                                                self.refresh_tools();
+                                            }
+                                        }
+                                    });
+                                });
+                            });
+
+                        // Conversion Log Panel
+                        egui::CollapsingHeader::new("Conversion log")
+                            .default_open(true)
+                            .show(ui, |ui| {
+                                self.render_log_toolbar(ui, ctx, false);
+                                self.render_log_viewer(ui, "inline_log_scroll", 200.0);
+                            });
+                    });
             });
+
+        // Expandable Diagnostic Log Window
+        let mut open_expanded = self.log_expanded;
+        if open_expanded {
+            egui::Window::new("Diagnostic Log Viewer")
+                .open(&mut open_expanded)
+                .resizable(true)
+                .default_size([780.0, 520.0])
+                .min_size([480.0, 320.0])
+                .show(ctx, |ui| {
+                    self.render_log_toolbar(ui, ctx, true);
+                    let avail = ui.available_height().max(200.0);
+                    self.render_log_viewer(ui, "expanded_log_scroll", avail);
+                });
+            self.log_expanded = open_expanded;
+        }
 
         if hovering_file {
             let rect = ctx.screen_rect();

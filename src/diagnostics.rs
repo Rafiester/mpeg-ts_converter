@@ -1346,6 +1346,275 @@ pub fn format_summary(
     s
 }
 
+pub fn build_consolidated_diagnostics_report(
+    input_path: Option<&Path>,
+    output_path: Option<&Path>,
+    settings_summary: &str,
+    status: &str,
+    source_summary: Option<&str>,
+    ffmpeg_command: Option<&str>,
+    ffmpeg_version: Option<&str>,
+    filter_graph: Option<&str>,
+    completion_summary: Option<&str>,
+    warning: Option<&str>,
+    error_message: Option<&str>,
+    diag_dir: Option<&Path>,
+    full_log_path: Option<&Path>,
+) -> String {
+    let mut out = String::new();
+    out.push_str("============================================================\n");
+    out.push_str("TS REBUILD — CONSOLIDATED DIAGNOSTIC REPORT\n");
+    out.push_str("============================================================\n\n");
+    out.push_str(&format!("Status: {status}\n"));
+    out.push_str(&format!(
+        "Input:  {}\n",
+        input_path
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "None".into())
+    ));
+    out.push_str(&format!(
+        "Output: {}\n",
+        output_path
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "None".into())
+    ));
+    out.push_str(&format!("Settings: {settings_summary}\n"));
+    if let Some(cs) = completion_summary {
+        out.push_str(&format!("Result: {cs}\n"));
+    }
+    if let Some(w) = warning {
+        out.push_str(&format!("Validation Warning: {w}\n"));
+    }
+    if let Some(e) = error_message {
+        out.push_str(&format!("Error: {e}\n"));
+    }
+
+    out.push_str("\n--- DIAGNOSTIC FILE LOCATIONS ---\n");
+    out.push_str(&format!(
+        "Diagnostics Directory: {}\n",
+        diag_dir
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "Unavailable (Detailed Sync Diagnostics was disabled)".into())
+    ));
+    out.push_str(&format!(
+        "Complete FFmpeg Log:   {}\n",
+        full_log_path
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "Unavailable".into())
+    ));
+
+    out.push_str("\n--- FFMPEG VERSION ---\n");
+    if let Some(ver) = ffmpeg_version {
+        out.push_str(ver.trim());
+        out.push('\n');
+    } else if let Some(d) = diag_dir {
+        out.push_str(
+            &fs::read_to_string(d.join("ffmpeg_version.txt"))
+                .unwrap_or_else(|_| "Unavailable".into()),
+        );
+    } else {
+        out.push_str("Unavailable (run a conversion first)\n");
+    }
+
+    out.push_str("\n--- EXACT EXECUTED FFMPEG COMMAND ---\n");
+    if let Some(cmd) = ffmpeg_command {
+        out.push_str(cmd.trim());
+        out.push('\n');
+    } else if let Some(d) = diag_dir {
+        out.push_str(
+            &fs::read_to_string(d.join("ffmpeg_command.txt"))
+                .unwrap_or_else(|_| "Unavailable".into()),
+        );
+    } else {
+        out.push_str("Unavailable (run a conversion first)\n");
+    }
+
+    out.push_str("\n--- COMPLETE FILTER GRAPH ---\n");
+    if let Some(fg) = filter_graph {
+        out.push_str(fg.trim());
+        out.push('\n');
+    } else {
+        out.push_str("Unavailable (run a conversion first)\n");
+    }
+
+    out.push_str("\n--- INPUT FILE METADATA ---\n");
+    if let Some(d) = diag_dir {
+        out.push_str(
+            &fs::read_to_string(d.join("input_metadata.json"))
+                .unwrap_or_else(|_| source_summary.unwrap_or("Unavailable").to_owned()),
+        );
+        out.push('\n');
+    } else {
+        out.push_str(source_summary.unwrap_or("Unavailable"));
+        out.push('\n');
+    }
+
+    out.push_str("\n--- OUTPUT FILE METADATA ---\n");
+    if let Some(d) = diag_dir {
+        out.push_str(
+            &fs::read_to_string(d.join("output_metadata.json"))
+                .unwrap_or_else(|_| completion_summary.unwrap_or("Unavailable").to_owned()),
+        );
+        out.push('\n');
+    } else {
+        out.push_str(completion_summary.unwrap_or("Unavailable"));
+        out.push('\n');
+    }
+
+    out.push_str("\n--- TIMING, DURATION & DISCONTINUITY ANALYSIS ---\n");
+    if let Some(d) = diag_dir {
+        if let Ok(report) = fs::read_to_string(d.join("sync_report.txt")) {
+            out.push_str(&report);
+        } else {
+            out.push_str("Unavailable (sync_report.txt not generated)\n");
+        }
+        if let Ok(ts_raw) = fs::read_to_string(d.join("timestamp_analysis.json")) {
+            if let Ok(v) = serde_json::from_str::<Value>(&ts_raw) {
+                if v.get("comparison").is_some_and(|c| !c.is_null()) {
+                    out.push_str("\n--- ROOT-CAUSE CLASSIFICATION (JSON COMPARISON) ---\n");
+                    out.push_str(
+                        &serde_json::to_string_pretty(&v["comparison"]).unwrap_or_default(),
+                    );
+                    out.push('\n');
+                }
+            }
+        }
+    } else {
+        out.push_str(
+            "Unavailable (Enable 'Detailed Sync Diagnostics' for packet-level A/V timeline analysis)\n",
+        );
+    }
+
+    let raw_log = full_log_path
+        .and_then(|p| fs::read_to_string(p).ok())
+        .or_else(|| diag_dir.and_then(|d| fs::read_to_string(d.join("ffmpeg_stderr.log")).ok()))
+        .unwrap_or_default();
+
+    let mut resample_lines = Vec::new();
+    let mut frame_drop_lines = Vec::new();
+    let mut warn_err_lines = Vec::new();
+    for line in raw_log.lines() {
+        let lower = line.to_ascii_lowercase();
+        if lower.contains("aresample") || lower.contains("async") || lower.contains("compensat") {
+            resample_lines.push(line);
+        }
+        if lower.contains("drop") || lower.contains("dup") || lower.contains("more than") {
+            frame_drop_lines.push(line);
+        }
+        if lower.contains("error")
+            || lower.contains("warning")
+            || lower.contains("discontinuity")
+            || lower.contains("corrupt")
+            || lower.contains("invalid")
+            || lower.contains("failed")
+        {
+            warn_err_lines.push(line);
+        }
+    }
+
+    out.push_str("\n--- AUDIO RESAMPLING DIAGNOSTICS ---\n");
+    if resample_lines.is_empty() {
+        out.push_str("None logged in FFmpeg stderr\n");
+    } else {
+        for l in resample_lines.iter().take(50) {
+            out.push_str(l);
+            out.push('\n');
+        }
+    }
+
+    out.push_str("\n--- DROPPED / DUPLICATED FRAMES ---\n");
+    if frame_drop_lines.is_empty() {
+        out.push_str("None logged in FFmpeg stderr\n");
+    } else {
+        for l in frame_drop_lines.iter().take(50) {
+            out.push_str(l);
+            out.push('\n');
+        }
+    }
+
+    out.push_str("\n--- FFMPEG WARNINGS & ERRORS (EXCERPT) ---\n");
+    if warn_err_lines.is_empty() {
+        out.push_str("None logged\n");
+    } else {
+        for l in warn_err_lines.iter().take(80) {
+            out.push_str(l);
+            out.push('\n');
+        }
+    }
+
+    out
+}
+
+pub fn export_diagnostics_zip(
+    diag_dir: Option<&Path>,
+    full_log_path: Option<&Path>,
+    consolidated_report: &str,
+    dest_zip: &Path,
+) -> Result<(), String> {
+    let temp_stage = env::temp_dir().join(format!(
+        "ts-rebuild-zip-stage-{}",
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    fs::create_dir_all(&temp_stage).map_err(|e| format!("Cannot create staging folder: {e}"))?;
+
+    let copy_res = (|| -> Result<(), String> {
+        if let Some(dir) = diag_dir {
+            if dir.is_dir() {
+                for entry in fs::read_dir(dir).map_err(|e| e.to_string())? {
+                    let entry = entry.map_err(|e| e.to_string())?;
+                    let path = entry.path();
+                    if path.is_file() {
+                        if let Some(name) = path.file_name() {
+                            fs::copy(&path, temp_stage.join(name)).map_err(|e| e.to_string())?;
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(log_p) = full_log_path {
+            if log_p.is_file() && !temp_stage.join("ffmpeg_stderr.log").exists() {
+                let _ = fs::copy(log_p, temp_stage.join("ffmpeg_stderr.log"));
+            }
+        }
+        let _ = fs::write(
+            temp_stage.join("consolidated_diagnostics.txt"),
+            consolidated_report,
+        );
+
+        let src_glob = format!("{}\\*", temp_stage.display());
+        let ps_cmd = format!(
+            "Compress-Archive -Path '{}' -DestinationPath '{}' -Force",
+            src_glob.replace('\'', "''"),
+            dest_zip.display().to_string().replace('\'', "''")
+        );
+
+        let mut cmd = std::process::Command::new("powershell");
+        cmd.args(["-NoProfile", "-NonInteractive", "-Command", &ps_cmd])
+            .stdin(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x08000000);
+        }
+        let out = cmd
+            .output()
+            .map_err(|e| format!("Failed to invoke PowerShell Compress-Archive: {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "ZIP export failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        Ok(())
+    })();
+
+    let _ = fs::remove_dir_all(&temp_stage);
+    copy_res
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -114,6 +114,12 @@ pub struct Job {
 
 pub enum WorkerEvent {
     Info(String),
+    LogFile(PathBuf),
+    CommandInfo {
+        command: String,
+        version: String,
+        filter_graph: String,
+    },
     Progress(ProgressUpdate),
     Done(Result<CompletionInfo, String>),
 }
@@ -124,6 +130,10 @@ pub struct CompletionInfo {
     pub summary: String,
     pub warning: Option<String>,
     pub diagnostics_dir: Option<PathBuf>,
+    pub full_log_path: PathBuf,
+    pub ffmpeg_command: String,
+    pub ffmpeg_version: String,
+    pub filter_graph: String,
 }
 
 pub fn binary_name(base: &str) -> String {
@@ -570,18 +580,34 @@ pub fn rebuild(
         return Err("Output folder does not exist".into());
     }
 
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|e| e.to_string())?
+        .as_nanos();
+
+    let versions = capture_versions(&job.ffmpeg_path, &job.ffprobe_path);
     let diag_dir = if job.detailed_diagnostics {
         let dir = create_diagnostic_dir()?;
         let _ = tx.send(WorkerEvent::Info(format!(
             "Detailed Sync Diagnostics enabled → {}",
             dir.display()
         )));
-        let versions = capture_versions(&job.ffmpeg_path, &job.ffprobe_path);
-        let _ = fs::write(dir.join("ffmpeg_version.txt"), versions);
+        let _ = fs::write(dir.join("ffmpeg_version.txt"), &versions);
         Some(dir)
     } else {
         None
     };
+
+    let full_log_path = diag_dir
+        .as_ref()
+        .map(|d| d.join("ffmpeg_stderr.log"))
+        .unwrap_or_else(|| {
+            env::temp_dir().join(format!(
+                "ts-rebuild-stderr-{}-{stamp}.log",
+                std::process::id()
+            ))
+        });
+    let _ = tx.send(WorkerEvent::LogFile(full_log_path.clone()));
 
     let _ = tx.send(WorkerEvent::Info(
         "Probing source file with FFprobe…".into(),
@@ -633,21 +659,32 @@ pub fn rebuild(
         parse_duration(&meta["format"]["duration"]).or_else(|| parse_duration(&video["duration"]));
     let expected_secs = src_duration.map(|d| d / job.speed);
 
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|e| e.to_string())?
-        .as_nanos();
     let temp = parent.join(format!(
         ".ts-rebuild-{}-{stamp}.part.mp4",
         std::process::id()
     ));
 
     let args = build_ffmpeg_args(job, has_audio, &target_fps, target_hz, &temp);
+    let command_text = format_command_file(&job.ffmpeg_path, &args);
+    let vf_str = if (job.speed - 1.0).abs() <= 0.00001 {
+        format!("fps={target_fps}:start_time=0")
+    } else {
+        format!("setpts=PTS/{},fps={target_fps}:start_time=0", job.speed)
+    };
+    let af_str = if has_audio {
+        build_audio_filter(job.speed, job.audio_sync, job.preserve_pitch)
+    } else {
+        "None (video only)".to_owned()
+    };
+    let filter_graph = format!("-vf {vf_str}\n-af {af_str}");
+
+    let _ = tx.send(WorkerEvent::CommandInfo {
+        command: command_text.clone(),
+        version: versions.clone(),
+        filter_graph: filter_graph.clone(),
+    });
     if let Some(dir) = &diag_dir {
-        let _ = fs::write(
-            dir.join("ffmpeg_command.txt"),
-            format_command_file(&job.ffmpeg_path, &args),
-        );
+        let _ = fs::write(dir.join("ffmpeg_command.txt"), &command_text);
     }
 
     let result = (|| -> Result<CompletionInfo, String> {
@@ -729,7 +766,7 @@ pub fn rebuild(
                                 elapsed_secs,
                                 eta_secs,
                                 output_bytes,
-                                status_text: "Converting…".into(),
+                                status_text: "Converting".into(),
                             }));
                         }
                         _ => {}
@@ -739,11 +776,11 @@ pub fn rebuild(
         });
 
         let log_tx = tx.clone();
-        let stderr_log_path = diag_dir.as_ref().map(|d| d.join("ffmpeg_stderr.log"));
+        let stderr_log_path = full_log_path.clone();
         let log_thread = thread::spawn(move || {
             let mut tail = VecDeque::new();
-            let mut file_writer = stderr_log_path
-                .and_then(|p| fs::File::create(p).ok())
+            let mut file_writer = fs::File::create(&stderr_log_path)
+                .ok()
                 .map(std::io::BufWriter::new);
             for line in BufReader::new(stderr).lines().map_while(Result::ok) {
                 if let Some(w) = &mut file_writer {
@@ -789,7 +826,7 @@ pub fn rebuild(
             elapsed_secs: start_time.elapsed().as_secs_f64(),
             eta_secs: Some(0.0),
             output_bytes: fs::metadata(&temp).map(|m| m.len()).unwrap_or(0),
-            status_text: "Validating MP4…".into(),
+            status_text: "Analyzing output".into(),
         }));
 
         let out_meta = probe_raw(&job.ffprobe_path, &temp, cancel)?;
@@ -817,6 +854,16 @@ pub fn rebuild(
         fs::rename(&temp, &job.output).map_err(|e| format!("Cannot finalize MP4: {e}"))?;
 
         if let (Some(dir), Some(in_a)) = (&diag_dir, &input_analysis) {
+            let _ = tx.send(WorkerEvent::Progress(ProgressUpdate {
+                fraction: 0.99,
+                processed_secs: expected_secs.unwrap_or(0.0),
+                expected_secs,
+                speed_text: "—".into(),
+                elapsed_secs: start_time.elapsed().as_secs_f64(),
+                eta_secs: Some(0.0),
+                output_bytes: fs::metadata(&job.output).map(|m| m.len()).unwrap_or(0),
+                status_text: "Generating diagnostics".into(),
+            }));
             let _ = tx.send(WorkerEvent::Info(
                 "Diagnostics: scanning output packets and writing sync reports…".into(),
             ));
@@ -850,6 +897,10 @@ pub fn rebuild(
             ),
             warning: validation.warning,
             diagnostics_dir: diag_dir.clone(),
+            full_log_path: full_log_path.clone(),
+            ffmpeg_command: command_text.clone(),
+            ffmpeg_version: versions.clone(),
+            filter_graph: filter_graph.clone(),
         })
     })();
 
