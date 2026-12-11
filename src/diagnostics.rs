@@ -113,6 +113,14 @@ pub struct CheckpointRow {
 }
 
 #[derive(Clone, Debug)]
+pub struct DecodedAudioCoverage {
+    pub decoded_frame_count: u64,
+    pub total_pcm_samples: u64,
+    pub sample_rate: Option<u64>,
+    pub decoded_duration_secs: Option<f64>,
+}
+
+#[derive(Clone, Debug)]
 pub struct MediaAnalysis {
     pub path: String,
     pub format_name: String,
@@ -128,6 +136,8 @@ pub struct MediaAnalysis {
     pub effective_duration_diff_v_minus_a: Option<f64>,
     pub av_sync_stats: Option<AvSyncStats>,
     pub transport_scan: Option<TransportScanReport>,
+    pub decoded_audio: Option<DecodedAudioCoverage>,
+    pub demuxer_mitigation: Option<String>,
     pub checkpoints: Vec<CheckpointRow>,
 }
 
@@ -227,20 +237,21 @@ fn quote_arg(s: &str) -> String {
 pub fn probe_packets(
     ffprobe_exe: &Path,
     path: &Path,
+    extra_input_args: &[&str],
     cancel: &AtomicBool,
 ) -> Result<(Vec<PacketRecord>, String), String> {
-    let mut child = hidden_command(ffprobe_exe)
-        .args([
-            "-v",
-            "warning",
-            "-probesize",
-            "100M",
-            "-analyzeduration",
-            "100M",
-            "-show_packets",
-            "-of",
-            "json",
-        ])
+    let mut cmd = hidden_command(ffprobe_exe);
+    cmd.args([
+        "-v",
+        "warning",
+        "-probesize",
+        "100M",
+        "-analyzeduration",
+        "100M",
+    ]);
+    cmd.args(extra_input_args);
+    let mut child = cmd
+        .args(["-show_packets", "-of", "json"])
         .arg(path)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -362,7 +373,115 @@ pub fn write_packets_csv(path: &Path, packets: &[PacketRecord]) -> Result<(), St
     w.flush().map_err(|e| e.to_string())
 }
 
-pub fn analyze_media(path: &Path, meta: &Value, packets: &[PacketRecord]) -> MediaAnalysis {
+/// Decode audio frames via FFprobe to count exact decoded PCM samples (`nb_samples`)
+/// separately from container packet counts.
+pub fn probe_decoded_audio_samples(
+    ffprobe_exe: &Path,
+    path: &Path,
+    extra_input_args: &[&str],
+    cancel: &AtomicBool,
+) -> Result<DecodedAudioCoverage, String> {
+    let mut cmd = hidden_command(ffprobe_exe);
+    cmd.args([
+        "-v",
+        "error",
+        "-probesize",
+        "100M",
+        "-analyzeduration",
+        "100M",
+    ]);
+    cmd.args(extra_input_args);
+    let mut child = cmd
+        .args([
+            "-select_streams",
+            "a:0",
+            "-show_entries",
+            "frame=nb_samples,sample_rate",
+            "-of",
+            "csv=p=0",
+        ])
+        .arg(path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("FFprobe audio frame scan unavailable: {e}"))?;
+
+    let mut stdout = child.stdout.take().ok_or("Missing FFprobe stdout")?;
+    let mut stderr = child.stderr.take().ok_or("Missing FFprobe stderr")?;
+    let out_handle = thread::spawn(move || {
+        let mut buf = Vec::new();
+        stdout.read_to_end(&mut buf).map(|_| buf)
+    });
+    let err_handle = thread::spawn(move || {
+        let mut buf = Vec::new();
+        stderr.read_to_end(&mut buf).map(|_| buf)
+    });
+
+    let status = wait_cancel(&mut child, cancel);
+    let out = out_handle
+        .join()
+        .map_err(|_| "FFprobe audio stdout reader failed".to_owned())?
+        .map_err(|e| e.to_string())?;
+    let _ = err_handle.join();
+    if !status?.success() {
+        return Err("FFprobe decoded audio scan failed".into());
+    }
+
+    let mut decoded_frame_count = 0_u64;
+    let mut total_pcm_samples = 0_u64;
+    let mut sample_rate: Option<u64> = None;
+
+    for line in String::from_utf8_lossy(&out).lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut parts = trimmed.split(',');
+        let p0 = parts.next().and_then(|s| s.trim().parse::<u64>().ok());
+        let p1 = parts.next().and_then(|s| s.trim().parse::<u64>().ok());
+        // ffprobe outputs sample_rate,nb_samples or nb_samples,sample_rate depending on entry order;
+        // sample_rate is >= 8000 while AAC/PCM frame nb_samples is typically <= 4096.
+        match (p0, p1) {
+            (Some(a), Some(b)) => {
+                let (sr, nb) = if a >= 8000 && b <= 8192 {
+                    (a, b)
+                } else {
+                    (b, a)
+                };
+                if sample_rate.is_none() && sr > 0 {
+                    sample_rate = Some(sr);
+                }
+                decoded_frame_count += 1;
+                total_pcm_samples += nb;
+            }
+            (Some(nb), None) => {
+                decoded_frame_count += 1;
+                total_pcm_samples += nb;
+            }
+            _ => {}
+        }
+    }
+
+    let decoded_duration_secs = sample_rate
+        .filter(|&sr| sr > 0)
+        .map(|sr| total_pcm_samples as f64 / sr as f64);
+
+    Ok(DecodedAudioCoverage {
+        decoded_frame_count,
+        total_pcm_samples,
+        sample_rate,
+        decoded_duration_secs,
+    })
+}
+
+pub fn analyze_media(
+    path: &Path,
+    meta: &Value,
+    packets: &[PacketRecord],
+    decoded_audio: Option<DecodedAudioCoverage>,
+    demuxer_mitigation: Option<String>,
+) -> MediaAnalysis {
     let format_name = meta["format"]["format_name"]
         .as_str()
         .unwrap_or("unknown")
@@ -434,6 +553,8 @@ pub fn analyze_media(path: &Path, meta: &Value, packets: &[PacketRecord]) -> Med
         effective_duration_diff_v_minus_a,
         av_sync_stats,
         transport_scan,
+        decoded_audio,
+        demuxer_mitigation,
         checkpoints,
     }
 }
@@ -1017,6 +1138,13 @@ fn media_to_json(m: &MediaAnalysis) -> Value {
             "pcr_jump_events": t.pcr_jump_events,
             "pcr_wraparound_events": t.pcr_wraparound_events,
         })),
+        "decoded_audio": m.decoded_audio.as_ref().map(|d| json!({
+            "decoded_frame_count": d.decoded_frame_count,
+            "total_pcm_samples": d.total_pcm_samples,
+            "sample_rate": d.sample_rate,
+            "decoded_duration_secs": d.decoded_duration_secs,
+        })),
+        "demuxer_mitigation": m.demuxer_mitigation,
         "video": m.video.as_ref().map(stream_to_json),
         "audio": m.audio.as_ref().map(stream_to_json),
         "checkpoints": m.checkpoints.iter().map(|c| json!({
@@ -1250,6 +1378,19 @@ fn append_media_section(r: &mut String, title: &str, m: &MediaAnalysis) {
         ));
     }
 
+    if let Some(da) = &m.decoded_audio {
+        r.push_str(&format!(
+            "Decoded Audio PCM Coverage: frames={}, total_pcm_samples={}, sample_rate={} Hz, decoded_duration={}\n",
+            da.decoded_frame_count,
+            da.total_pcm_samples,
+            da.sample_rate.map(|x| x.to_string()).unwrap_or_else(|| "?".into()),
+            fmt_opt_s(da.decoded_duration_secs),
+        ));
+    }
+    if let Some(dm) = &m.demuxer_mitigation {
+        r.push_str(&format!("Demuxer Mitigation Applied: {dm}\n"));
+    }
+
     if !m.checkpoints.is_empty() {
         r.push_str("\nCheckpoints (Presentation Timeline & Coverage):\n");
         r.push_str(&format!(
@@ -1346,15 +1487,26 @@ pub fn format_summary(
     s
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn build_consolidated_diagnostics_report(
     input_path: Option<&Path>,
     output_path: Option<&Path>,
+    input_format: Option<&str>,
     settings_summary: &str,
     status: &str,
     source_summary: Option<&str>,
     ffmpeg_command: Option<&str>,
     ffmpeg_version: Option<&str>,
     filter_graph: Option<&str>,
+    raw_src_v_dur: Option<&str>,
+    raw_src_a_dur: Option<&str>,
+    parsed_src_v_dur: Option<f64>,
+    parsed_src_a_dur: Option<f64>,
+    raw_out_v_dur: Option<&str>,
+    raw_out_a_dur: Option<&str>,
+    parsed_out_v_dur: Option<f64>,
+    parsed_out_a_dur: Option<f64>,
+    demuxer_mitigation: Option<&str>,
     completion_summary: Option<&str>,
     warning: Option<&str>,
     error_message: Option<&str>,
@@ -1365,29 +1517,58 @@ pub fn build_consolidated_diagnostics_report(
     out.push_str("============================================================\n");
     out.push_str("TS REBUILD — CONSOLIDATED DIAGNOSTIC REPORT\n");
     out.push_str("============================================================\n\n");
-    out.push_str(&format!("Status: {status}\n"));
+    out.push_str(&format!("Status:        {status}\n"));
     out.push_str(&format!(
-        "Input:  {}\n",
+        "Input Path:    {}\n",
         input_path
             .map(|p| p.display().to_string())
             .unwrap_or_else(|| "None".into())
     ));
     out.push_str(&format!(
-        "Output: {}\n",
+        "Input Format:  {}\n",
+        input_format.unwrap_or("Unavailable (run a conversion first)")
+    ));
+    out.push_str(&format!(
+        "Output Path:   {}\n",
         output_path
             .map(|p| p.display().to_string())
             .unwrap_or_else(|| "None".into())
     ));
-    out.push_str(&format!("Settings: {settings_summary}\n"));
+    out.push_str(&format!("Settings:      {settings_summary}\n"));
+    if let Some(dm) = demuxer_mitigation {
+        out.push_str(&format!("Demuxer Fix:   {dm}\n"));
+    }
     if let Some(cs) = completion_summary {
-        out.push_str(&format!("Result: {cs}\n"));
+        out.push_str(&format!("Result:        {cs}\n"));
     }
     if let Some(w) = warning {
         out.push_str(&format!("Validation Warning: {w}\n"));
     }
     if let Some(e) = error_message {
-        out.push_str(&format!("Error: {e}\n"));
+        out.push_str(&format!("Error:         {e}\n"));
     }
+
+    out.push_str("\n--- RAW vs PARSED DURATION PRECISION ---\n");
+    out.push_str(&format!(
+        "Source Video Duration: raw={:?} -> parsed={}\n",
+        raw_src_v_dur.unwrap_or("Unavailable"),
+        fmt_opt_s(parsed_src_v_dur)
+    ));
+    out.push_str(&format!(
+        "Source Audio Duration: raw={:?} -> parsed={}\n",
+        raw_src_a_dur.unwrap_or("Unavailable"),
+        fmt_opt_s(parsed_src_a_dur)
+    ));
+    out.push_str(&format!(
+        "Output Video Duration: raw={:?} -> parsed={}\n",
+        raw_out_v_dur.unwrap_or("Unavailable"),
+        fmt_opt_s(parsed_out_v_dur)
+    ));
+    out.push_str(&format!(
+        "Output Audio Duration: raw={:?} -> parsed={}\n",
+        raw_out_a_dur.unwrap_or("Unavailable"),
+        fmt_opt_s(parsed_out_a_dur)
+    ));
 
     out.push_str("\n--- DIAGNOSTIC FILE LOCATIONS ---\n");
     out.push_str(&format!(

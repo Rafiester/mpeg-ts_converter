@@ -133,6 +133,12 @@ struct App {
     last_command: Option<String>,
     last_version: Option<String>,
     last_filter_graph: Option<String>,
+    last_input_format: Option<String>,
+    last_raw_src_v_dur: Option<String>,
+    last_raw_src_a_dur: Option<String>,
+    last_parsed_src_v_dur: Option<f64>,
+    last_parsed_src_a_dur: Option<f64>,
+    last_demuxer_mitigation: Option<String>,
     last_diag_dir: Option<PathBuf>,
 
     log_word_wrap: bool,
@@ -193,6 +199,12 @@ impl App {
             last_command: None,
             last_version: None,
             last_filter_graph: None,
+            last_input_format: None,
+            last_raw_src_v_dur: None,
+            last_raw_src_a_dur: None,
+            last_parsed_src_v_dur: None,
+            last_parsed_src_a_dur: None,
+            last_demuxer_mitigation: None,
             last_diag_dir: None,
             log_word_wrap: true,
             log_auto_scroll: true,
@@ -331,16 +343,66 @@ impl App {
             .as_ref()
             .map(|c| c.filter_graph.as_str())
             .or(self.last_filter_graph.as_deref());
+        let input_format = self
+            .completion
+            .as_ref()
+            .map(|c| c.input_format.as_str())
+            .or(self.last_input_format.as_deref());
+        let raw_src_v_dur = self
+            .completion
+            .as_ref()
+            .and_then(|c| c.raw_src_v_dur.as_deref())
+            .or(self.last_raw_src_v_dur.as_deref());
+        let raw_src_a_dur = self
+            .completion
+            .as_ref()
+            .and_then(|c| c.raw_src_a_dur.as_deref())
+            .or(self.last_raw_src_a_dur.as_deref());
+        let parsed_src_v_dur = self
+            .completion
+            .as_ref()
+            .and_then(|c| c.parsed_src_v_dur)
+            .or(self.last_parsed_src_v_dur);
+        let parsed_src_a_dur = self
+            .completion
+            .as_ref()
+            .and_then(|c| c.parsed_src_a_dur)
+            .or(self.last_parsed_src_a_dur);
+        let raw_out_v_dur = self
+            .completion
+            .as_ref()
+            .and_then(|c| c.raw_out_v_dur.as_deref());
+        let raw_out_a_dur = self
+            .completion
+            .as_ref()
+            .and_then(|c| c.raw_out_a_dur.as_deref());
+        let parsed_out_v_dur = self.completion.as_ref().and_then(|c| c.parsed_out_v_dur);
+        let parsed_out_a_dur = self.completion.as_ref().and_then(|c| c.parsed_out_a_dur);
+        let demuxer_mitigation = self
+            .completion
+            .as_ref()
+            .and_then(|c| c.demuxer_mitigation.as_deref())
+            .or(self.last_demuxer_mitigation.as_deref());
 
         build_consolidated_diagnostics_report(
             self.input.as_deref(),
             self.output.as_deref(),
+            input_format,
             &self.settings_summary(),
             &self.status,
             src_summary.as_deref(),
             cmd,
             ver,
             fg,
+            raw_src_v_dur,
+            raw_src_a_dur,
+            parsed_src_v_dur,
+            parsed_src_a_dur,
+            raw_out_v_dur,
+            raw_out_a_dur,
+            parsed_out_v_dur,
+            parsed_out_a_dur,
+            demuxer_mitigation,
             comp_summary,
             warning,
             self.error_message.as_deref(),
@@ -477,6 +539,12 @@ impl App {
         self.last_command = None;
         self.last_version = None;
         self.last_filter_graph = None;
+        self.last_input_format = None;
+        self.last_raw_src_v_dur = None;
+        self.last_raw_src_a_dur = None;
+        self.last_parsed_src_v_dur = None;
+        self.last_parsed_src_a_dur = None;
+        self.last_demuxer_mitigation = None;
         self.last_diag_dir = None;
         self.completion = None;
         self.error_message = None;
@@ -565,10 +633,22 @@ impl App {
                         command,
                         version,
                         filter_graph,
+                        input_format,
+                        raw_src_v_dur,
+                        raw_src_a_dur,
+                        parsed_src_v_dur,
+                        parsed_src_a_dur,
+                        demuxer_mitigation,
                     } => {
                         self.last_command = Some(command);
                         self.last_version = Some(version);
                         self.last_filter_graph = Some(filter_graph);
+                        self.last_input_format = Some(input_format);
+                        self.last_raw_src_v_dur = raw_src_v_dur;
+                        self.last_raw_src_a_dur = raw_src_a_dur;
+                        self.last_parsed_src_v_dur = parsed_src_v_dur;
+                        self.last_parsed_src_a_dur = parsed_src_a_dur;
+                        self.last_demuxer_mitigation = demuxer_mitigation;
                     }
                     WorkerEvent::Progress(p) => {
                         self.status = p.status_text.clone();
