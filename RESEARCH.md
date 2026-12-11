@@ -79,3 +79,18 @@ All referenced projects were studied for algorithmic understanding only; no thir
 - **Original user test file not present in workspace**: Pipeline comparisons were verified against synthetic MPEG-TS fixtures (including a `0.40 s` V/A boundary difference, late audio/video starts, mid-GOP cuts, mid-stream gaps, and `23.976`/`59.94` fps); the user's specific 129.40 s recording still needs to be run with **Detailed Sync Diagnostics** enabled to confirm its exact root cause.
 - **Timeline alignment ≠ semantic lip-sync**: Packet/frame timestamp alignment and coverage verify container/stream timing integrity only; they cannot verify that spoken words match lip movement if the upstream broadcaster encoded an already-desynced feed.
 - **Single-track scope**: Only the first video stream (`0:v:0`) and first audio stream (`0:a:0`) are rebuilt; multi-track audio, subtitles, interlaced field flags, and HDR tone mapping are outside current scope.
+
+---
+
+## 6. Malformed MP4 Sample Index (`wrong sample count`) Investigation
+
+Inspecting the actual failing source file (`mov,mp4,m4a,3gp,3g2,mj2`) alongside `FFmpeg/libavformat/mov.c`, `axiomatic-systems/Bento4` (`Source/C++/Core/Ap4StscAtom.cpp`), `gpac/gpac` (`src/isomedia/stbl_read.c`), and `anthwlock/untrunc` (`src/track.cpp`) established:
+
+- **Exact Mismatch**: Track 0 (Video) had `stsc` entries `(1, 151), (2, 300), (14, 130)` across `14` chunks (`151 + 12×300 + 130 = 3881` samples), exceeding `stsz.sample_count = 3880` by 1 phantom trailing sample.
+- **Why FFmpeg Fails Where Bento4/GPAC Do Not**: Bento4 (`GetChunkForSample`) and GPAC (`stbl_GetSampleInfos`) iterate `1..stsz.sampleCount` and look up chunks in `stsc`, never indexing past `stsz`. FFmpeg's `mov_build_index()` iterates by chunk × `stsc.count` and returns early at `current_sample >= sc->sample_count` (`mov.c:5601–5604`), **after** all `3880` video samples are indexed, skipping `mov_fix_index()` (`mov.c:5788`) on Track 0 while still executing `mov_fix_index()` on Track 1 (Audio), which truncated audio from `5571` → `5556` packets (`-15,702` PCM samples / `-0.356 s`).
+- **Strategy Comparison (A vs B vs C)**:
+  - **A (Default)**: Video `3880/3880`, Audio `5556/5571` (`5,689,002` PCM = `129.002 s`), boundary diff `-0.398 s`.
+  - **B (`-ignore_editlist 1`)**: Video `3880/3880`, Audio `5571/5571` (`5,704,704` PCM = `129.358 s`), boundary diff `-0.042 s`, but discards all single-entry `elst` start offsets and AAC priming metadata.
+  - **C (`-advanced_editlist 0`)**: Video `3880/3880`, Audio `5571/5571` (`5,704,704` PCM = `129.358 s`), boundary diff `-0.042 s`, **while retaining basic single-entry `elst` `time_offset` and AAC `initial_padding`** (`mov.c:5538–5545`).
+- **Evidence-Based Decision**: TS Rebuild now measures actual `nb_read_packets` vs declared `nb_frames` for Default vs `-advanced_editlist 0` whenever `wrong sample count` is detected on a MOV/MP4 input, applies `-advanced_editlist 0` only when measured to recover packets, logs before/after packet counts, and explicitly distinguishes `Source packets successfully recovered` vs `Source recovery incomplete` without suppressing FFmpeg's `wrong sample count` warning or modifying the source file.
+

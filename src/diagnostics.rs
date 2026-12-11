@@ -121,6 +121,18 @@ pub struct DecodedAudioCoverage {
 }
 
 #[derive(Clone, Debug)]
+pub struct Mp4TrackTableInfo {
+    pub track_index: usize,
+    pub stsz_sample_count: Option<u32>,
+    pub stco_chunk_count: Option<u32>,
+    pub stsc_computed_samples: Option<u64>,
+    pub stsc_entry_count: Option<u32>,
+    pub elst_entries: Vec<(u64, i64)>,
+    pub mdhd_timescale: Option<u32>,
+    pub mdhd_duration: Option<u64>,
+}
+
+#[derive(Clone, Debug)]
 pub struct MediaAnalysis {
     pub path: String,
     pub format_name: String,
@@ -136,6 +148,7 @@ pub struct MediaAnalysis {
     pub effective_duration_diff_v_minus_a: Option<f64>,
     pub av_sync_stats: Option<AvSyncStats>,
     pub transport_scan: Option<TransportScanReport>,
+    pub mp4_sample_tables: Vec<Mp4TrackTableInfo>,
     pub decoded_audio: Option<DecodedAudioCoverage>,
     pub demuxer_mitigation: Option<String>,
     pub checkpoints: Vec<CheckpointRow>,
@@ -539,6 +552,11 @@ pub fn analyze_media(
 
     let av_sync_stats = compute_av_sync_stats(&v_packets, &a_packets);
     let transport_scan = scan_transport_stream(path);
+    let mp4_sample_tables = if format_name.contains("mp4") || format_name.contains("mov") {
+        scan_mp4_sample_tables(path)
+    } else {
+        Vec::new()
+    };
     let checkpoints = compute_checkpoints(video.as_ref(), audio.as_ref(), &v_packets, &a_packets);
 
     MediaAnalysis {
@@ -553,6 +571,7 @@ pub fn analyze_media(
         effective_duration_diff_v_minus_a,
         av_sync_stats,
         transport_scan,
+        mp4_sample_tables,
         decoded_audio,
         demuxer_mitigation,
         checkpoints,
@@ -952,6 +971,206 @@ fn scan_transport_stream(path: &Path) -> Option<TransportScanReport> {
     })
 }
 
+/// Pure-Rust ISO BMFF (`moov`) inspector for diagnostic mode.
+/// Reads only top-level box headers to locate `moov`, then extracts per-track
+/// `stsc`, `stsz`, `stco`/`co64`, `elst`, and `mdhd` values to identify exact
+/// sample-table mismatches (`wrong sample count`).
+fn scan_mp4_sample_tables(path: &Path) -> Vec<Mp4TrackTableInfo> {
+    use std::io::{Seek, SeekFrom};
+    let Ok(mut file) = fs::File::open(path) else {
+        return Vec::new();
+    };
+    let Ok(file_len) = file.metadata().map(|m| m.len()) else {
+        return Vec::new();
+    };
+
+    let mut pos = 0_u64;
+    let mut moov_bytes: Option<Vec<u8>> = None;
+    let mut hdr = [0u8; 16];
+    while pos + 8 <= file_len {
+        if file.seek(SeekFrom::Start(pos)).is_err() || file.read_exact(&mut hdr[..8]).is_err() {
+            break;
+        }
+        let sz32 = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as u64;
+        let box_type = [hdr[4], hdr[5], hdr[6], hdr[7]];
+        let (box_size, header_len) = if sz32 == 1 && pos + 16 <= file_len {
+            if file.read_exact(&mut hdr[8..16]).is_err() {
+                break;
+            }
+            (
+                u64::from_be_bytes([
+                    hdr[8], hdr[9], hdr[10], hdr[11], hdr[12], hdr[13], hdr[14], hdr[15],
+                ]),
+                16_u64,
+            )
+        } else if sz32 == 0 {
+            (file_len - pos, 8_u64)
+        } else {
+            (sz32, 8_u64)
+        };
+        if box_size < header_len || pos + box_size > file_len {
+            break;
+        }
+        if &box_type == b"moov" {
+            let payload_len = (box_size - header_len) as usize;
+            if payload_len <= 64 * 1024 * 1024 {
+                let mut buf = vec![0u8; payload_len];
+                if file.read_exact(&mut buf).is_ok() {
+                    moov_bytes = Some(buf);
+                }
+            }
+            break;
+        }
+        pos += box_size;
+    }
+
+    let Some(moov) = moov_bytes else {
+        return Vec::new();
+    };
+
+    let mut tracks = Vec::new();
+    parse_moov_children(&moov, &mut tracks);
+    tracks
+}
+
+fn read_u32_be(b: &[u8], off: usize) -> Option<u32> {
+    let s = b.get(off..off + 4)?;
+    Some(u32::from_be_bytes([s[0], s[1], s[2], s[3]]))
+}
+
+fn read_i32_be(b: &[u8], off: usize) -> Option<i32> {
+    let s = b.get(off..off + 4)?;
+    Some(i32::from_be_bytes([s[0], s[1], s[2], s[3]]))
+}
+
+fn read_u64_be(b: &[u8], off: usize) -> Option<u64> {
+    let s = b.get(off..off + 8)?;
+    Some(u64::from_be_bytes([
+        s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
+    ]))
+}
+
+fn read_i64_be(b: &[u8], off: usize) -> Option<i64> {
+    let s = b.get(off..off + 8)?;
+    Some(i64::from_be_bytes([
+        s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
+    ]))
+}
+
+fn iter_boxes(data: &[u8]) -> Vec<(&[u8; 4], &[u8])> {
+    let mut res = Vec::new();
+    let mut pos = 0usize;
+    while pos + 8 <= data.len() {
+        let sz = read_u32_be(data, pos).unwrap_or(0) as usize;
+        let typ: &[u8; 4] = data[pos + 4..pos + 8].try_into().unwrap();
+        let box_len = if sz == 0 { data.len() - pos } else { sz };
+        if box_len < 8 || pos + box_len > data.len() {
+            break;
+        }
+        res.push((typ, &data[pos + 8..pos + box_len]));
+        pos += box_len;
+    }
+    res
+}
+
+fn parse_moov_children(moov: &[u8], tracks: &mut Vec<Mp4TrackTableInfo>) {
+    for (typ, payload) in iter_boxes(moov) {
+        if typ == b"trak" {
+            let mut info = Mp4TrackTableInfo {
+                track_index: tracks.len(),
+                stsz_sample_count: None,
+                stco_chunk_count: None,
+                stsc_computed_samples: None,
+                stsc_entry_count: None,
+                elst_entries: Vec::new(),
+                mdhd_timescale: None,
+                mdhd_duration: None,
+            };
+            let mut stsc_raw: Vec<(u32, u32)> = Vec::new();
+            parse_trak_recursive(payload, &mut info, &mut stsc_raw);
+            if let Some(chunk_count) = info.stco_chunk_count {
+                if !stsc_raw.is_empty() {
+                    let mut sum = 0_u64;
+                    for i in 0..stsc_raw.len() {
+                        let first = stsc_raw[i].0;
+                        let spc = stsc_raw[i].1 as u64;
+                        let next_first = if i + 1 < stsc_raw.len() {
+                            stsc_raw[i + 1].0
+                        } else {
+                            chunk_count.saturating_add(1)
+                        };
+                        if next_first > first {
+                            sum = sum.saturating_add((next_first - first) as u64 * spc);
+                        }
+                    }
+                    info.stsc_computed_samples = Some(sum);
+                }
+            }
+            tracks.push(info);
+        }
+    }
+}
+
+fn parse_trak_recursive(data: &[u8], info: &mut Mp4TrackTableInfo, stsc_raw: &mut Vec<(u32, u32)>) {
+    for (typ, payload) in iter_boxes(data) {
+        match typ {
+            b"edts" | b"mdia" | b"minf" | b"stbl" => {
+                parse_trak_recursive(payload, info, stsc_raw);
+            }
+            b"mdhd" => {
+                let ver = payload.first().copied().unwrap_or(0);
+                if ver == 0 {
+                    info.mdhd_timescale = read_u32_be(payload, 12);
+                    info.mdhd_duration = read_u32_be(payload, 16).map(u64::from);
+                } else if ver == 1 {
+                    info.mdhd_timescale = read_u32_be(payload, 20);
+                    info.mdhd_duration = read_u64_be(payload, 24);
+                }
+            }
+            b"elst" => {
+                let ver = payload.first().copied().unwrap_or(0);
+                let cnt = read_u32_be(payload, 4).unwrap_or(0) as usize;
+                for i in 0..cnt.min(16) {
+                    if ver == 0 {
+                        let base = 8 + i * 12;
+                        if let (Some(sd), Some(mt)) =
+                            (read_u32_be(payload, base), read_i32_be(payload, base + 4))
+                        {
+                            info.elst_entries.push((sd as u64, mt as i64));
+                        }
+                    } else if ver == 1 {
+                        let base = 8 + i * 20;
+                        if let (Some(sd), Some(mt)) =
+                            (read_u64_be(payload, base), read_i64_be(payload, base + 8))
+                        {
+                            info.elst_entries.push((sd, mt));
+                        }
+                    }
+                }
+            }
+            b"stsz" => {
+                info.stsz_sample_count = read_u32_be(payload, 8);
+            }
+            b"stco" | b"co64" => {
+                info.stco_chunk_count = read_u32_be(payload, 4);
+            }
+            b"stsc" => {
+                let cnt = read_u32_be(payload, 4).unwrap_or(0);
+                info.stsc_entry_count = Some(cnt);
+                for i in 0..(cnt as usize).min(100_000) {
+                    let base = 8 + i * 12;
+                    if let (Some(first), Some(spc)) =
+                        (read_u32_be(payload, base), read_u32_be(payload, base + 4))
+                    {
+                        stsc_raw.push((first, spc));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 fn compute_checkpoints(
     video: Option<&StreamTimeline>,
     audio: Option<&StreamTimeline>,
@@ -1144,6 +1363,20 @@ fn media_to_json(m: &MediaAnalysis) -> Value {
             "sample_rate": d.sample_rate,
             "decoded_duration_secs": d.decoded_duration_secs,
         })),
+        "mp4_sample_tables": m.mp4_sample_tables.iter().map(|t| json!({
+            "track_index": t.track_index,
+            "stsz_sample_count": t.stsz_sample_count,
+            "stco_chunk_count": t.stco_chunk_count,
+            "stsc_entry_count": t.stsc_entry_count,
+            "stsc_computed_samples": t.stsc_computed_samples,
+            "sample_count_mismatch": match (t.stsc_computed_samples, t.stsz_sample_count) {
+                (Some(sc), Some(sz)) => Some(sc != sz as u64),
+                _ => None,
+            },
+            "elst_entries": t.elst_entries,
+            "mdhd_timescale": t.mdhd_timescale,
+            "mdhd_duration": t.mdhd_duration,
+        })).collect::<Vec<_>>(),
         "demuxer_mitigation": m.demuxer_mitigation,
         "video": m.video.as_ref().map(stream_to_json),
         "audio": m.audio.as_ref().map(stream_to_json),
@@ -1387,8 +1620,29 @@ fn append_media_section(r: &mut String, title: &str, m: &MediaAnalysis) {
             fmt_opt_s(da.decoded_duration_secs),
         ));
     }
+    if !m.mp4_sample_tables.is_empty() {
+        r.push_str("\nMP4 Sample Table Inspection (moov/trak):\n");
+        for t in &m.mp4_sample_tables {
+            let mismatch = match (t.stsc_computed_samples, t.stsz_sample_count) {
+                (Some(sc), Some(sz)) if sc != sz as u64 => {
+                    format!(" [MISMATCH: stsc_sum={sc} != stsz={sz}]")
+                }
+                _ => String::new(),
+            };
+            r.push_str(&format!(
+                "  Track {}: stsz_samples={:?}, stco_chunks={:?}, stsc_entries={:?}, stsc_sum={:?}, elst={:?}{}\n",
+                t.track_index,
+                t.stsz_sample_count,
+                t.stco_chunk_count,
+                t.stsc_entry_count,
+                t.stsc_computed_samples,
+                t.elst_entries,
+                mismatch,
+            ));
+        }
+    }
     if let Some(dm) = &m.demuxer_mitigation {
-        r.push_str(&format!("Demuxer Mitigation Applied: {dm}\n"));
+        r.push_str(&format!("Demuxer Evidence & Recovery: {dm}\n"));
     }
 
     if !m.checkpoints.is_empty() {

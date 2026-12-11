@@ -465,12 +465,96 @@ fn build_audio_filter(speed: f64, audio_sync: bool, preserve_pitch: bool) -> Str
     filters.join(",")
 }
 
+#[derive(Clone, Debug)]
+struct PacketCountSummary {
+    v_declared: Option<u64>,
+    v_read: Option<u64>,
+    v_dur: Option<f64>,
+    a_declared: Option<u64>,
+    a_read: Option<u64>,
+    a_dur: Option<f64>,
+}
+
+fn probe_packet_counts(
+    ffprobe_exe: &Path,
+    path: &Path,
+    extra_input_args: &[&str],
+    cancel: &AtomicBool,
+) -> Result<PacketCountSummary, String> {
+    let mut cmd = hidden_command(ffprobe_exe);
+    cmd.args([
+        "-v",
+        "error",
+        "-probesize",
+        "100M",
+        "-analyzeduration",
+        "100M",
+    ]);
+    cmd.args(extra_input_args);
+    let mut child = cmd
+        .args([
+            "-count_packets",
+            "-show_entries",
+            "stream=codec_type,duration,nb_frames,nb_read_packets",
+            "-of",
+            "json",
+        ])
+        .arg(path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("FFprobe packet count probe failed: {e}"))?;
+
+    let mut stdout = child.stdout.take().ok_or("Missing FFprobe stdout")?;
+    let mut stderr = child.stderr.take().ok_or("Missing FFprobe stderr")?;
+    let out_h = thread::spawn(move || {
+        let mut b = Vec::new();
+        stdout.read_to_end(&mut b).map(|_| b)
+    });
+    let err_h = thread::spawn(move || {
+        let mut b = Vec::new();
+        stderr.read_to_end(&mut b).map(|_| b)
+    });
+
+    let status = wait_cancel(&mut child, cancel);
+    let out = out_h
+        .join()
+        .map_err(|_| "FFprobe stdout reader failed".to_owned())?
+        .map_err(|e| e.to_string())?;
+    let _ = err_h.join();
+    if !status?.success() {
+        return Err("FFprobe packet count probe exited with error".into());
+    }
+
+    let val: Value =
+        serde_json::from_slice(&out).map_err(|e| format!("Invalid packet count JSON: {e}"))?;
+    let empty = Vec::new();
+    let streams = val["streams"].as_array().unwrap_or(&empty);
+    let v = streams.iter().find(|s| s["codec_type"] == "video");
+    let a = streams.iter().find(|s| s["codec_type"] == "audio");
+
+    let parse_u64 = |opt: Option<&Value>, key: &str| {
+        opt.and_then(|s| s[key].as_str())
+            .and_then(|s| s.parse::<u64>().ok())
+    };
+
+    Ok(PacketCountSummary {
+        v_declared: parse_u64(v, "nb_frames"),
+        v_read: parse_u64(v, "nb_read_packets"),
+        v_dur: v.and_then(|s| parse_duration(&s["duration"])),
+        a_declared: parse_u64(a, "nb_frames"),
+        a_read: parse_u64(a, "nb_read_packets"),
+        a_dur: a.and_then(|s| parse_duration(&s["duration"])),
+    })
+}
+
 fn build_ffmpeg_args(
     job: &Job,
     has_audio: bool,
     target_fps: &str,
     target_hz: f64,
-    ignore_editlist: bool,
+    demuxer_extra_args: &[&str],
     temp_out: &Path,
 ) -> Vec<String> {
     let loglevel = if job.detailed_diagnostics {
@@ -500,8 +584,8 @@ fn build_ffmpeg_args(
     .into_iter()
     .map(str::to_owned)
     .collect();
-    if ignore_editlist {
-        args.extend(["-ignore_editlist".into(), "1".into()]);
+    for a in demuxer_extra_args {
+        args.push((*a).to_owned());
     }
     args.push("-i".into());
     args.push(job.input.display().to_string());
@@ -650,20 +734,98 @@ pub fn rebuild(
     let has_wrong_sample_count = probe_stderr
         .to_ascii_lowercase()
         .contains("wrong sample count");
-    let ignore_editlist = is_mov_mp4 && has_wrong_sample_count;
 
-    let (meta, demuxer_mitigation) = if ignore_editlist {
-        let msg = "Malformed MOV/MP4 sample table detected ('wrong sample count' in libavformat/mov.c:mov_build_index causes asymmetric edit-list truncation). Applied -ignore_editlist 1 for symmetric video/audio demuxing.".to_owned();
-        let _ = tx.send(WorkerEvent::Info(msg.clone()));
-        let (meta_fixed, _) = probe_raw_with_stderr(
+    let mut use_adv_editlist_zero = false;
+    let mut recovery_incomplete = false;
+    let mut demuxer_mitigation: Option<String> = None;
+
+    let meta = if is_mov_mp4 && has_wrong_sample_count {
+        let _ = tx.send(WorkerEvent::Info(
+            "Malformed sample index detected ('wrong sample count' in MOV/MP4 demuxer). Measuring packet counts before/after edit-list workaround…".into(),
+        ));
+        let before = probe_packet_counts(&job.ffprobe_path, &job.input, &[], cancel).ok();
+        let after = probe_packet_counts(
             &job.ffprobe_path,
             &job.input,
-            &["-ignore_editlist", "1"],
+            &["-advanced_editlist", "0"],
             cancel,
-        )?;
-        (meta_fixed, Some(msg))
+        )
+        .ok();
+
+        let mut notes = vec![
+            "Malformed sample index detected (FFmpeg MOV/MP4 demuxer reported 'wrong sample count'; source file on disk is never modified so FFmpeg will still log this warning during conversion).".to_owned(),
+        ];
+
+        if let Some(b) = &before {
+            notes.push(format!(
+                "Default demuxing measured: video {}/{} pkts (hdr {:?}s), audio {}/{} pkts (hdr {:?}s).",
+                b.v_read.map(|x| x.to_string()).unwrap_or_else(|| "?".into()),
+                b.v_declared.map(|x| x.to_string()).unwrap_or_else(|| "?".into()),
+                b.v_dur.map(|d| format!("{d:.3}")).unwrap_or_else(|| "?".into()),
+                b.a_read.map(|x| x.to_string()).unwrap_or_else(|| "?".into()),
+                b.a_declared.map(|x| x.to_string()).unwrap_or_else(|| "?".into()),
+                b.a_dur.map(|d| format!("{d:.3}")).unwrap_or_else(|| "?".into()),
+            ));
+        }
+
+        if let (Some(b), Some(a)) = (&before, &after) {
+            let a_gained = a.a_read.unwrap_or(0).saturating_sub(b.a_read.unwrap_or(0));
+            let v_gained = a.v_read.unwrap_or(0).saturating_sub(b.v_read.unwrap_or(0));
+            if a_gained > 0 || v_gained > 0 {
+                use_adv_editlist_zero = true;
+                notes.push(format!(
+                    "Edit-list workaround applied (-advanced_editlist 0): video {}/{} pkts (+{}), audio {}/{} pkts (+{}), hdr dur V={}s A={}s.",
+                    a.v_read.map(|x| x.to_string()).unwrap_or_else(|| "?".into()),
+                    a.v_declared.map(|x| x.to_string()).unwrap_or_else(|| "?".into()),
+                    v_gained,
+                    a.a_read.map(|x| x.to_string()).unwrap_or_else(|| "?".into()),
+                    a.a_declared.map(|x| x.to_string()).unwrap_or_else(|| "?".into()),
+                    a_gained,
+                    a.v_dur.map(|d| format!("{d:.3}")).unwrap_or_else(|| "?".into()),
+                    a.a_dur.map(|d| format!("{d:.3}")).unwrap_or_else(|| "?".into()),
+                ));
+            } else {
+                notes.push(
+                    "Edit-list workaround (-advanced_editlist 0) did not recover additional packets; keeping default demuxing.".to_owned(),
+                );
+            }
+
+            let active = if use_adv_editlist_zero { a } else { b };
+            let v_ok = active
+                .v_declared
+                .is_none_or(|d| active.v_read.unwrap_or(0) >= d);
+            let a_ok = active
+                .a_declared
+                .is_none_or(|d| active.a_read.unwrap_or(0) >= d);
+            if v_ok && a_ok {
+                notes.push(
+                    "Source packets successfully recovered: all declared video and audio samples were accessible to the demuxer.".to_owned(),
+                );
+            } else {
+                recovery_incomplete = true;
+                notes.push(
+                    "Source recovery incomplete: some declared samples remain inaccessible to FFmpeg's MOV demuxer (container-level repair may be required).".to_owned(),
+                );
+            }
+        }
+
+        let combined = notes.join(" ");
+        let _ = tx.send(WorkerEvent::Info(combined.clone()));
+        demuxer_mitigation = Some(combined);
+
+        if use_adv_editlist_zero {
+            let (meta_c, _) = probe_raw_with_stderr(
+                &job.ffprobe_path,
+                &job.input,
+                &["-advanced_editlist", "0"],
+                cancel,
+            )?;
+            meta_c
+        } else {
+            meta_initial
+        }
     } else {
-        (meta_initial, None)
+        meta_initial
     };
 
     let streams = meta["streams"]
@@ -683,8 +845,8 @@ pub fn rebuild(
     let src_v_dur = parse_duration(&video["duration"]);
     let src_a_dur = audio_stream.and_then(|a| parse_duration(&a["duration"]));
 
-    let probe_extra_args: &[&str] = if ignore_editlist {
-        &["-ignore_editlist", "1"]
+    let demuxer_extra_args: &[&str] = if use_adv_editlist_zero {
+        &["-advanced_editlist", "0"]
     } else {
         &[]
     };
@@ -697,10 +859,10 @@ pub fn rebuild(
             "Diagnostics: scanning source packets and decoded audio samples with FFprobe…".into(),
         ));
         let (in_pkts, _in_stderr) =
-            probe_packets(&job.ffprobe_path, &job.input, probe_extra_args, cancel)?;
+            probe_packets(&job.ffprobe_path, &job.input, demuxer_extra_args, cancel)?;
         write_packets_csv(&dir.join("input_packets.csv"), &in_pkts)?;
         let decoded_audio = if has_audio {
-            probe_decoded_audio_samples(&job.ffprobe_path, &job.input, probe_extra_args, cancel)
+            probe_decoded_audio_samples(&job.ffprobe_path, &job.input, demuxer_extra_args, cancel)
                 .ok()
         } else {
             None
@@ -742,7 +904,7 @@ pub fn rebuild(
         has_audio,
         &target_fps,
         target_hz,
-        ignore_editlist,
+        demuxer_extra_args,
         &temp,
     );
     let command_text = format_command_file(&job.ffmpeg_path, &args);
@@ -940,7 +1102,7 @@ pub fn rebuild(
                 (Some(vd), Some(ad)) => Some((vd - ad) / job.speed),
                 _ => None,
             });
-        let validation = validate_output(
+        let mut validation = validate_output(
             &out_meta,
             src_width,
             src_height,
@@ -949,6 +1111,17 @@ pub fn rebuild(
             expected_secs,
             src_dur_diff,
         )?;
+        if recovery_incomplete {
+            let extra = "Source recovery incomplete: malformed sample index left some declared source samples inaccessible. Output synchronization remains uncertain; verify in your editor.";
+            validation.warning = Some(match validation.warning {
+                Some(w) => format!("{w} {extra}"),
+                None => extra.to_owned(),
+            });
+        } else if has_wrong_sample_count && validation.warning.is_none() {
+            let _ = tx.send(WorkerEvent::Info(
+                "Output timestamp validation passed. Note: source had a malformed sample index; output synchronization remains uncertain until verified in your editor.".into(),
+            ));
+        }
 
         if cancel.load(Ordering::Relaxed) {
             return Err("Conversion cancelled".into());
