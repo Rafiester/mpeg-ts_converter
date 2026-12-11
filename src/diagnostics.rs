@@ -1,4 +1,6 @@
-use crate::pipeline::{format_clock, hidden_command, parse_fps, wait_cancel, Job};
+use crate::pipeline::{
+    format_clock, hidden_command, parse_fps, wait_cancel, Job, VerificationResults,
+};
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
@@ -1761,6 +1763,7 @@ pub fn build_consolidated_diagnostics_report(
     parsed_out_v_dur: Option<f64>,
     parsed_out_a_dur: Option<f64>,
     demuxer_mitigation: Option<&str>,
+    verification: Option<&VerificationResults>,
     completion_summary: Option<&str>,
     warning: Option<&str>,
     error_message: Option<&str>,
@@ -1800,6 +1803,46 @@ pub fn build_consolidated_diagnostics_report(
     }
     if let Some(e) = error_message {
         out.push_str(&format!("Error:         {e}\n"));
+    }
+
+    if let Some(v) = verification {
+        out.push_str("\n--- SEPARATE VALIDATION RESULTS ---\n");
+        out.push_str(&format!(
+            "Source container integrity:  {}\n",
+            v.source_container_integrity
+        ));
+        out.push_str(&format!(
+            "Source packet accessibility: {}\n",
+            v.source_packet_accessibility
+        ));
+        out.push_str(&format!(
+            "Output container integrity:  {}\n",
+            v.output_container_integrity
+        ));
+        out.push_str(&format!(
+            "Output decoding integrity:   {}\n",
+            v.output_decoding_integrity
+        ));
+        out.push_str(&format!(
+            "Output timestamp alignment:  {}\n",
+            v.output_timestamp_alignment
+        ));
+        if let Some(rep) = &v.decode_report {
+            out.push_str(&format!(
+                "Output decode pass details:  exit_code={:?}, wrong_sample_count={}, decoded_v_frames={:?}/{:?}, decoded_a_frames={:?}, decoded_pcm_samples={:?}\n",
+                rep.exit_code,
+                rep.has_wrong_sample_count,
+                rep.decoded_video_frames,
+                rep.declared_video_frames,
+                rep.decoded_audio_frames,
+                rep.decoded_pcm_samples,
+            ));
+            if !rep.raw_stderr.trim().is_empty() {
+                out.push_str("Output decode stderr:\n");
+                out.push_str(rep.raw_stderr.trim());
+                out.push('\n');
+            }
+        }
     }
 
     out.push_str("\n--- RAW vs PARSED DURATION PRECISION ---\n");
@@ -2115,6 +2158,7 @@ mod tests {
             audio_sync: true,
             preserve_pitch: true,
             detailed_diagnostics: true,
+            full_decode_verify: true,
             ffmpeg_path: ffmpeg,
             ffprobe_path: ffprobe,
         };
@@ -2122,6 +2166,15 @@ mod tests {
         let (tx, _rx) = mpsc::channel::<WorkerEvent>();
         let cancel = AtomicBool::new(false);
         let res = rebuild(&job, &tx, &cancel).expect("rebuild should succeed");
+        let rep = res
+            .verification
+            .decode_report
+            .as_ref()
+            .expect("full decode verification report should be present");
+        assert!(rep.success);
+        assert!(!rep.has_wrong_sample_count);
+        assert!(rep.decoded_video_frames.unwrap_or(0) > 0);
+        assert!(rep.decoded_pcm_samples.unwrap_or(0) > 0);
         let dir = res.diagnostics_dir.expect("diagnostics_dir should be set");
 
         for expected in [

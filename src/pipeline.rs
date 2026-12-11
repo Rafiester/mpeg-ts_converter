@@ -108,8 +108,33 @@ pub struct Job {
     pub audio_sync: bool,
     pub preserve_pitch: bool,
     pub detailed_diagnostics: bool,
+    pub full_decode_verify: bool,
     pub ffmpeg_path: PathBuf,
     pub ffprobe_path: PathBuf,
+}
+
+#[derive(Clone, Debug)]
+pub struct DecodeCheckReport {
+    pub exit_code: Option<i32>,
+    pub success: bool,
+    pub has_wrong_sample_count: bool,
+    pub error_lines: Vec<String>,
+    pub decoded_video_frames: Option<u64>,
+    pub declared_video_frames: Option<u64>,
+    pub decoded_audio_frames: Option<u64>,
+    pub decoded_pcm_samples: Option<u64>,
+    pub audio_sample_rate: Option<u64>,
+    pub raw_stderr: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct VerificationResults {
+    pub source_container_integrity: String,
+    pub source_packet_accessibility: String,
+    pub output_container_integrity: String,
+    pub output_decoding_integrity: String,
+    pub output_timestamp_alignment: String,
+    pub decode_report: Option<DecodeCheckReport>,
 }
 
 pub enum WorkerEvent {
@@ -150,6 +175,7 @@ pub struct CompletionInfo {
     pub parsed_out_v_dur: Option<f64>,
     pub parsed_out_a_dur: Option<f64>,
     pub demuxer_mitigation: Option<String>,
+    pub verification: VerificationResults,
 }
 
 pub fn binary_name(base: &str) -> String {
@@ -738,6 +764,19 @@ pub fn rebuild(
     let mut use_adv_editlist_zero = false;
     let mut recovery_incomplete = false;
     let mut demuxer_mitigation: Option<String> = None;
+    let mut source_packet_accessibility =
+        "Not individually packet-counted (no sample-index error detected)".to_owned();
+
+    let source_container_integrity = if has_wrong_sample_count {
+        format!("Malformed sample index ('wrong sample count' reported by {input_format} demuxer)")
+    } else if !probe_stderr.trim().is_empty() {
+        format!(
+            "Demuxer warnings reported ({} line(s))",
+            probe_stderr.lines().count()
+        )
+    } else {
+        format!("Clean ({input_format}, 0 demuxer warnings)")
+    };
 
     let meta = if is_mov_mp4 && has_wrong_sample_count {
         let _ = tx.send(WorkerEvent::Info(
@@ -797,12 +836,29 @@ pub fn rebuild(
             let a_ok = active
                 .a_declared
                 .is_none_or(|d| active.a_read.unwrap_or(0) >= d);
+            let mode_label = if use_adv_editlist_zero {
+                "-advanced_editlist 0"
+            } else {
+                "default demuxer"
+            };
             if v_ok && a_ok {
-                notes.push(
-                    "Source packets successfully recovered: all declared video and audio samples were accessible to the demuxer.".to_owned(),
+                source_packet_accessibility = format!(
+                    "Declared packet counts accessible via {mode_label} (V: {}/{}, A: {}/{}; matching declared counts does not guarantee lossless source recovery)",
+                    active.v_read.map(|x| x.to_string()).unwrap_or_else(|| "?".into()),
+                    active.v_declared.map(|x| x.to_string()).unwrap_or_else(|| "?".into()),
+                    active.a_read.map(|x| x.to_string()).unwrap_or_else(|| "?".into()),
+                    active.a_declared.map(|x| x.to_string()).unwrap_or_else(|| "?".into()),
                 );
+                notes.push(format!("{source_packet_accessibility}."));
             } else {
                 recovery_incomplete = true;
+                source_packet_accessibility = format!(
+                    "Incomplete via {mode_label} (V: {}/{}, A: {}/{}; some declared samples inaccessible)",
+                    active.v_read.map(|x| x.to_string()).unwrap_or_else(|| "?".into()),
+                    active.v_declared.map(|x| x.to_string()).unwrap_or_else(|| "?".into()),
+                    active.a_read.map(|x| x.to_string()).unwrap_or_else(|| "?".into()),
+                    active.a_declared.map(|x| x.to_string()).unwrap_or_else(|| "?".into()),
+                );
                 notes.push(
                     "Source recovery incomplete: some declared samples remain inaccessible to FFmpeg's MOV demuxer (container-level repair may be required).".to_owned(),
                 );
@@ -1077,14 +1133,15 @@ pub fn rebuild(
             status_text: "Analyzing output".into(),
         }));
 
-        let out_meta = probe_raw(&job.ffprobe_path, &temp, cancel)?;
+        let (out_meta, out_probe_stderr) =
+            probe_raw_with_stderr(&job.ffprobe_path, &temp, &[], cancel)?;
         let out_streams = out_meta["streams"].as_array();
-        let raw_out_v_dur = out_streams
-            .and_then(|arr| arr.iter().find(|s| s["codec_type"] == "video"))
-            .and_then(|s| s["duration"].as_str().map(str::to_owned));
-        let raw_out_a_dur = out_streams
-            .and_then(|arr| arr.iter().find(|s| s["codec_type"] == "audio"))
-            .and_then(|s| s["duration"].as_str().map(str::to_owned));
+        let out_v_stream =
+            out_streams.and_then(|arr| arr.iter().find(|s| s["codec_type"] == "video"));
+        let out_a_stream =
+            out_streams.and_then(|arr| arr.iter().find(|s| s["codec_type"] == "audio"));
+        let raw_out_v_dur = out_v_stream.and_then(|s| s["duration"].as_str().map(str::to_owned));
+        let raw_out_a_dur = out_a_stream.and_then(|s| s["duration"].as_str().map(str::to_owned));
         let parsed_out_v_dur = raw_out_v_dur
             .as_deref()
             .and_then(|s| s.parse::<f64>().ok())
@@ -1093,6 +1150,18 @@ pub fn rebuild(
             .as_deref()
             .and_then(|s| s.parse::<f64>().ok())
             .filter(|x| x.is_finite() && *x > 0.0);
+        let out_v_start = out_v_stream
+            .and_then(|s| s["start_time"].as_str())
+            .and_then(|s| s.parse::<f64>().ok());
+        let out_a_start = out_a_stream
+            .and_then(|s| s["start_time"].as_str())
+            .and_then(|s| s.parse::<f64>().ok());
+        let out_v_declared_frames = out_v_stream
+            .and_then(|s| s["nb_frames"].as_str())
+            .and_then(|s| s.parse::<u64>().ok());
+        let out_probe_has_wrong_sample_count = out_probe_stderr
+            .to_ascii_lowercase()
+            .contains("wrong sample count");
 
         let src_dur_diff = input_analysis
             .as_ref()
@@ -1111,6 +1180,60 @@ pub fn rebuild(
             expected_secs,
             src_dur_diff,
         )?;
+        if out_probe_has_wrong_sample_count {
+            let msg = "Output MP4 itself reported 'wrong sample count' during FFprobe inspection.";
+            validation.warning = Some(match validation.warning {
+                Some(w) => format!("{w} {msg}"),
+                None => msg.to_owned(),
+            });
+        }
+
+        // Optional full output decode verification (FFmpeg decode to null)
+        let decode_report = if job.full_decode_verify {
+            let _ = tx.send(WorkerEvent::Progress(ProgressUpdate {
+                fraction: 0.99,
+                processed_secs: expected_secs.unwrap_or(0.0),
+                expected_secs,
+                speed_text: "—".into(),
+                elapsed_secs: start_time.elapsed().as_secs_f64(),
+                eta_secs: Some(0.0),
+                output_bytes: fs::metadata(&temp).map(|m| m.len()).unwrap_or(0),
+                status_text: "Analyzing output".into(),
+            }));
+            let _ = tx.send(WorkerEvent::Info(
+                "Running optional full output decode verification (FFmpeg → null)…".into(),
+            ));
+            let rep = verify_output_decode(
+                &job.ffmpeg_path,
+                &job.ffprobe_path,
+                &temp,
+                out_v_declared_frames,
+                has_audio,
+                cancel,
+            )?;
+            if !rep.success || rep.has_wrong_sample_count || !rep.error_lines.is_empty() {
+                let err_summary = format!(
+                    "Output decode verification reported issues (exit={:?}, wrong_sample_count={}, stderr_lines={}).",
+                    rep.exit_code,
+                    rep.has_wrong_sample_count,
+                    rep.error_lines.len()
+                );
+                let _ = tx.send(WorkerEvent::Info(err_summary.clone()));
+                validation.warning = Some(match validation.warning {
+                    Some(w) => format!("{w} {err_summary}"),
+                    None => err_summary,
+                });
+            } else {
+                let _ = tx.send(WorkerEvent::Info(format!(
+                    "Output decode verification passed (exit 0, 0 decode errors, no 'wrong sample count', V_decoded={:?}/{:?} frames, A_pcm={:?} samples).",
+                    rep.decoded_video_frames, rep.declared_video_frames, rep.decoded_pcm_samples
+                )));
+            }
+            Some(rep)
+        } else {
+            None
+        };
+
         if recovery_incomplete {
             let extra = "Source recovery incomplete: malformed sample index left some declared source samples inaccessible. Output synchronization remains uncertain; verify in your editor.";
             validation.warning = Some(match validation.warning {
@@ -1122,6 +1245,79 @@ pub fn rebuild(
                 "Output timestamp validation passed. Note: source had a malformed sample index; output synchronization remains uncertain until verified in your editor.".into(),
             ));
         }
+
+        let output_container_integrity = if out_probe_has_wrong_sample_count {
+            "Malformed ('wrong sample count' present in output MP4)".to_owned()
+        } else if !out_probe_stderr.trim().is_empty() {
+            format!(
+                "Valid MP4 with {} FFprobe warning(s) (no 'wrong sample count')",
+                out_probe_stderr.lines().count()
+            )
+        } else {
+            format!(
+                "Clean MP4 (H.264{}, 0 FFprobe warnings, no 'wrong sample count')",
+                if has_audio { " + AAC" } else { "" }
+            )
+        };
+
+        let output_decoding_integrity = match &decode_report {
+            Some(rep)
+                if rep.success && !rep.has_wrong_sample_count && rep.error_lines.is_empty() =>
+            {
+                let v_str = match (rep.decoded_video_frames, rep.declared_video_frames) {
+                    (Some(dec), Some(decl)) => format!("V: {dec}/{decl} frames"),
+                    (Some(dec), None) => format!("V: {dec} frames"),
+                    _ => "V: ok".into(),
+                };
+                let a_str = match (rep.decoded_pcm_samples, rep.audio_sample_rate) {
+                    (Some(pcm), Some(sr)) if sr > 0 => {
+                        format!(
+                            ", A: {pcm} PCM samples ({:.3}s @ {sr} Hz)",
+                            pcm as f64 / sr as f64
+                        )
+                    }
+                    _ if !has_audio => ", video only".into(),
+                    _ => String::new(),
+                };
+                format!("Passed (exit 0, 0 decode errors, {v_str}{a_str})")
+            }
+            Some(rep) => format!(
+                "Failed/Warnings (exit={:?}, wrong_sample_count={}, {} error/warning line(s))",
+                rep.exit_code,
+                rep.has_wrong_sample_count,
+                rep.error_lines.len()
+            ),
+            None => "Skipped (enable 'Full Output Decode Verification' in settings)".to_owned(),
+        };
+
+        let output_timestamp_alignment = match (parsed_out_v_dur, parsed_out_a_dur) {
+            (Some(vd), Some(ad)) => {
+                let vs = out_v_start.unwrap_or(0.0);
+                let as_ = out_a_start.unwrap_or(0.0);
+                let diff = vd - ad;
+                let status_prefix = if diff.abs() > 0.25 {
+                    format!("Discrepancy of {:.3}s", diff.abs())
+                } else {
+                    format!("Aligned within {:.3}s", diff.abs())
+                };
+                format!(
+                    "{status_prefix} (V: {vs:.3}→{:.3}s [{vd:.3}s], A: {as_:.3}→{:.3}s [{ad:.3}s]; lip-sync unverified)",
+                    vs + vd,
+                    as_ + ad
+                )
+            }
+            (Some(vd), None) => format!("Video only ({vd:.3}s)"),
+            _ => "Unavailable".to_owned(),
+        };
+
+        let verification = VerificationResults {
+            source_container_integrity,
+            source_packet_accessibility,
+            output_container_integrity,
+            output_decoding_integrity,
+            output_timestamp_alignment,
+            decode_report,
+        };
 
         if cancel.load(Ordering::Relaxed) {
             return Err("Conversion cancelled".into());
@@ -1146,6 +1342,9 @@ pub fn rebuild(
             let _ = tx.send(WorkerEvent::Info(
                 "Diagnostics: scanning output packets, decoded PCM samples, and writing sync reports…".into(),
             ));
+            if let Some(rep) = &verification.decode_report {
+                let _ = fs::write(dir.join("output_decode_stderr.log"), &rep.raw_stderr);
+            }
             if let Ok(pretty) = serde_json::to_string_pretty(&out_meta) {
                 let _ = fs::write(dir.join("output_metadata.json"), pretty);
             }
@@ -1196,6 +1395,7 @@ pub fn rebuild(
             parsed_out_v_dur,
             parsed_out_a_dur,
             demuxer_mitigation,
+            verification,
         })
     })();
 
@@ -1203,6 +1403,101 @@ pub fn rebuild(
         let _ = fs::remove_file(&temp);
     }
     result
+}
+
+fn verify_output_decode(
+    ffmpeg_exe: &Path,
+    ffprobe_exe: &Path,
+    output_mp4: &Path,
+    declared_video_frames: Option<u64>,
+    has_audio: bool,
+    cancel: &AtomicBool,
+) -> Result<DecodeCheckReport, String> {
+    let mut cmd = hidden_command(ffmpeg_exe);
+    cmd.args([
+        "-hide_banner",
+        "-nostdin",
+        "-v",
+        "warning",
+        "-nostats",
+        "-progress",
+        "pipe:1",
+        "-i",
+    ])
+    .arg(output_mp4)
+    .args(["-map", "0:v:0"]);
+    if has_audio {
+        cmd.args(["-map", "0:a:0"]);
+    }
+    let mut child = cmd
+        .args(["-f", "null", "-"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Failed to launch FFmpeg decode verification: {e}"))?;
+
+    let mut stdout = child.stdout.take().ok_or("Missing FFmpeg stdout")?;
+    let mut stderr = child.stderr.take().ok_or("Missing FFmpeg stderr")?;
+    let out_h = thread::spawn(move || {
+        let mut buf = Vec::new();
+        stdout.read_to_end(&mut buf).map(|_| buf)
+    });
+    let err_h = thread::spawn(move || {
+        let mut buf = Vec::new();
+        stderr.read_to_end(&mut buf).map(|_| buf)
+    });
+
+    let status = wait_cancel(&mut child, cancel)?;
+    let out = out_h
+        .join()
+        .map_err(|_| "Decode verification stdout reader failed".to_owned())?
+        .map_err(|e| e.to_string())?;
+    let err = err_h
+        .join()
+        .map_err(|_| "Decode verification stderr reader failed".to_owned())?
+        .map_err(|e| e.to_string())?;
+
+    let mut decoded_video_frames: Option<u64> = None;
+    for line in String::from_utf8_lossy(&out).lines() {
+        if let Some((k, v)) = line.split_once('=') {
+            if k.trim() == "frame" {
+                if let Ok(n) = v.trim().parse::<u64>() {
+                    decoded_video_frames = Some(n);
+                }
+            }
+        }
+    }
+
+    let raw_stderr = String::from_utf8_lossy(&err).into_owned();
+    let error_lines: Vec<String> = raw_stderr
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_owned)
+        .collect();
+    let has_wrong_sample_count = raw_stderr
+        .to_ascii_lowercase()
+        .contains("wrong sample count");
+
+    let audio_cov = if has_audio {
+        probe_decoded_audio_samples(ffprobe_exe, output_mp4, &[], cancel).ok()
+    } else {
+        None
+    };
+
+    Ok(DecodeCheckReport {
+        exit_code: status.code(),
+        success: status.success(),
+        has_wrong_sample_count,
+        error_lines,
+        decoded_video_frames,
+        declared_video_frames,
+        decoded_audio_frames: audio_cov.as_ref().map(|a| a.decoded_frame_count),
+        decoded_pcm_samples: audio_cov.as_ref().map(|a| a.total_pcm_samples),
+        audio_sample_rate: audio_cov.and_then(|a| a.sample_rate),
+        raw_stderr,
+    })
 }
 
 fn write_diagnostics_reports(

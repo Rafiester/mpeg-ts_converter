@@ -115,6 +115,7 @@ struct App {
     audio_sync: bool,
     preserve_pitch: bool,
     detailed_diagnostics: bool,
+    full_decode_verify: bool,
 
     manual_ffmpeg: Option<PathBuf>,
     manual_ffprobe: Option<PathBuf>,
@@ -185,6 +186,7 @@ impl App {
             audio_sync: true,
             preserve_pitch: true,
             detailed_diagnostics: false,
+            full_decode_verify: false,
             manual_ffmpeg: None,
             manual_ffprobe: None,
             tools,
@@ -223,7 +225,7 @@ impl App {
 
     fn settings_summary(&self) -> String {
         format!(
-            "{} | {}={} | FPS={} | Speed={:.2}x | AudioSync={} | PreservePitch={} | DetailedSyncDiagnostics={}",
+            "{} | {}={} | FPS={} | Speed={:.2}x | AudioSync={} | PreservePitch={} | DetailedSyncDiagnostics={} | FullDecodeVerify={}",
             self.encoder.label(),
             if self.encoder == Encoder::Nvidia { "CQ" } else { "CRF" },
             self.quality,
@@ -231,7 +233,8 @@ impl App {
             self.speed,
             self.audio_sync,
             self.preserve_pitch,
-            self.detailed_diagnostics
+            self.detailed_diagnostics,
+            self.full_decode_verify
         )
     }
 
@@ -403,6 +406,7 @@ impl App {
             parsed_out_v_dur,
             parsed_out_a_dur,
             demuxer_mitigation,
+            self.completion.as_ref().map(|c| &c.verification),
             comp_summary,
             warning,
             self.error_message.as_deref(),
@@ -528,6 +532,7 @@ impl App {
             audio_sync: self.audio_sync,
             preserve_pitch: self.preserve_pitch,
             detailed_diagnostics: self.detailed_diagnostics,
+            full_decode_verify: self.full_decode_verify,
             ffmpeg_path: ffmpeg,
             ffprobe_path: ffprobe,
         };
@@ -1105,12 +1110,9 @@ impl eframe::App for App {
                                                 &mut self.detailed_diagnostics,
                                                 "Detailed Sync Diagnostics",
                                             );
-                                            ui.label(
-                                                RichText::new(
-                                                    "Writes packet/timeline reports to logs/",
-                                                )
-                                                .size(11.5)
-                                                .color(TEXT_MUTED),
+                                            ui.checkbox(
+                                                &mut self.full_decode_verify,
+                                                "Full Output Decode Verification",
                                             );
                                         });
                                         ui.end_row();
@@ -1220,6 +1222,54 @@ impl eframe::App for App {
                                 if let Some(warn) = &done.warning {
                                     banner(ui, BG_WARN, TEXT_WARN, warn);
                                 }
+                                egui::Frame::new()
+                                    .fill(Color32::from_rgb(250, 251, 252))
+                                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                                    .corner_radius(CornerRadius::same(4))
+                                    .inner_margin(Margin::same(8))
+                                    .show(ui, |ui| {
+                                        egui::Grid::new("validation_results_grid")
+                                            .num_columns(2)
+                                            .spacing([12.0, 4.0])
+                                            .show(ui, |ui| {
+                                                let v = &done.verification;
+                                                for (label, val) in [
+                                                    (
+                                                        "Source container integrity",
+                                                        &v.source_container_integrity,
+                                                    ),
+                                                    (
+                                                        "Source packet accessibility",
+                                                        &v.source_packet_accessibility,
+                                                    ),
+                                                    (
+                                                        "Output container integrity",
+                                                        &v.output_container_integrity,
+                                                    ),
+                                                    (
+                                                        "Output decoding integrity",
+                                                        &v.output_decoding_integrity,
+                                                    ),
+                                                    (
+                                                        "Output timestamp alignment",
+                                                        &v.output_timestamp_alignment,
+                                                    ),
+                                                ] {
+                                                    ui.label(
+                                                        RichText::new(label)
+                                                            .size(11.5)
+                                                            .strong()
+                                                            .color(TEXT_PRIMARY),
+                                                    );
+                                                    ui.label(
+                                                        RichText::new(val)
+                                                            .size(11.5)
+                                                            .color(TEXT_MUTED),
+                                                    );
+                                                    ui.end_row();
+                                                }
+                                            });
+                                    });
                                 if let Some(diag_dir) = &done.diagnostics_dir {
                                     ui.horizontal_wrapped(|ui| {
                                         ui.label(
