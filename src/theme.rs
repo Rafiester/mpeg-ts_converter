@@ -66,14 +66,14 @@ pub const SHADOW_FOOTER: Shadow = Shadow {
 };
 
 // ── Typography Scale ─────────────────────────────────────────────────────────
-pub const FONT_APP_TITLE: f32 = 22.0;
-pub const FONT_SECTION_TITLE: f32 = 14.0;
-pub const FONT_BODY: f32 = 12.0;
-pub const FONT_LABEL: f32 = 12.0;
-pub const FONT_HELPER: f32 = 11.0;
+pub const FONT_APP_TITLE: f32 = 24.0;
+pub const FONT_SECTION_TITLE: f32 = 16.0;
+pub const FONT_BODY: f32 = 13.0;
+pub const FONT_LABEL: f32 = 13.0;
+pub const FONT_HELPER: f32 = 12.0;
 pub const FONT_METRIC: f32 = 12.0;
-pub const FONT_BADGE: f32 = 11.0;
-pub const FONT_LOG: f32 = 11.0;
+pub const FONT_BADGE: f32 = 12.0;
+pub const FONT_LOG: f32 = 12.0;
 
 pub fn regular_family() -> FontFamily {
     FontFamily::Name(Arc::from("poppins_regular"))
@@ -81,10 +81,6 @@ pub fn regular_family() -> FontFamily {
 
 pub fn medium_family() -> FontFamily {
     FontFamily::Name(Arc::from("poppins_medium"))
-}
-
-pub fn semibold_family() -> FontFamily {
-    medium_family()
 }
 
 pub fn font_light(size: f32) -> FontId {
@@ -99,24 +95,23 @@ pub fn font_medium(size: f32) -> FontId {
     FontId::new(size, medium_family())
 }
 
-pub fn font_semibold(size: f32) -> FontId {
-    font_medium(size)
-}
-
-// ── Compact Spacing & Geometry Scale ─────────────────────────────────────────
+// ── Scaled Compact Spacing & Geometry ────────────────────────────────────────
 #[allow(dead_code)]
-pub const SPACE_XS: f32 = 4.0;
-pub const SPACE_SM: f32 = 8.0;
-pub const SPACE_SECTION: f32 = 10.0;
-pub const SPACE_COL_GAP: f32 = 12.0;
-pub const SPACE_CARD: i8 = 12;
-pub const SPACE_WINDOW: i8 = 12;
+pub const SPACE_XS: f32 = 5.0;
+pub const SPACE_SM: f32 = 10.0;
+pub const SPACE_SECTION: f32 = 12.0;
+pub const SPACE_COL_GAP: f32 = 14.0;
+pub const SPACE_CARD: i8 = 15;
+pub const SPACE_WINDOW: i8 = 16;
 
 pub const CARD_RADIUS: u8 = 8;
-pub const CONTROL_RADIUS: u8 = 5;
-pub const CONTROL_HEIGHT: f32 = 32.0;
-pub const SMALL_CONTROL_HEIGHT: f32 = 27.0;
-pub const FORM_ROW_GAP: f32 = 8.0;
+pub const CONTROL_RADIUS: u8 = 6;
+pub const CONTROL_HEIGHT: f32 = 36.0;
+pub const ENCODER_HEIGHT: f32 = 38.0;
+pub const SMALL_CONTROL_HEIGHT: f32 = 30.0;
+pub const BADGE_HEIGHT: f32 = 24.0;
+pub const VALIDATION_ROW_HEIGHT: f32 = 35.0;
+pub const FORM_ROW_GAP: f32 = 10.0;
 
 const POPPINS_LIGHT_BYTES: &[u8] = include_bytes!("../assets/fonts/Poppins-Light.ttf");
 const POPPINS_REGULAR_BYTES: &[u8] = include_bytes!("../assets/fonts/Poppins-Regular.ttf");
@@ -176,12 +171,12 @@ pub fn apply_theme(ctx: &egui::Context) {
     .into();
 
     style.spacing.item_spacing = Vec2::new(SPACE_SM, SPACE_SM);
-    style.spacing.button_padding = Vec2::new(10.0, 5.0);
-    style.spacing.interact_size = Vec2::new(36.0, CONTROL_HEIGHT);
-    style.spacing.window_margin = Margin::same(12);
-    style.spacing.combo_height = 220.0;
+    style.spacing.button_padding = Vec2::new(12.0, 6.0);
+    style.spacing.interact_size = Vec2::new(40.0, CONTROL_HEIGHT);
+    style.spacing.window_margin = Margin::same(SPACE_WINDOW);
+    style.spacing.combo_height = 240.0;
     style.spacing.scroll = egui::style::ScrollStyle {
-        bar_width: 7.0,
+        bar_width: 8.0,
         floating: false,
         ..Default::default()
     };

@@ -62,8 +62,8 @@ const FPS_OPTIONS: [(&str, &str); 9] = [
 fn main() -> eframe::Result<()> {
     let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1200.0, 760.0])
-            .with_min_inner_size([800.0, 600.0]),
+            .with_inner_size([1240.0, 800.0])
+            .with_min_inner_size([840.0, 620.0]),
         ..Default::default()
     };
     eframe::run_native(
@@ -699,28 +699,28 @@ impl App {
         }
     }
 
-    // ── Fixed Compact Top Header (48–54px) ───────────────────────────────────
+    // ── Fixed Compact Top Header (52–58px) ───────────────────────────────────
     fn render_top_header(&self, ctx: &egui::Context) {
         egui::TopBottomPanel::top("top_header_panel")
             .frame(
                 egui::Frame::new()
                     .fill(BG_SURFACE)
                     .stroke(Stroke::new(1.0_f32, BORDER))
-                    .inner_margin(Margin::symmetric(14, 9)),
+                    .inner_margin(Margin::symmetric(16, 10)),
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 10.0;
+                    ui.spacing_mut().item_spacing.x = 12.0;
                     app_icon_badge(ui);
                     ui.label(
                         RichText::new("TS Rebuild")
                             .font(font_medium(FONT_APP_TITLE))
                             .color(TEXT_PRIMARY),
                     );
-                    ui.label(RichText::new("|").size(14.0).color(BORDER));
+                    ui.label(RichText::new("|").size(15.0).color(BORDER));
                     ui.label(
                         RichText::new("Media conversion & recovery utility")
-                            .size(FONT_HELPER)
+                            .size(FONT_BODY)
                             .color(TEXT_MUTED),
                     );
 
@@ -748,12 +748,12 @@ impl App {
                     .fill(BG_SURFACE)
                     .stroke(Stroke::new(1.0_f32, BORDER))
                     .shadow(SHADOW_FOOTER)
-                    .inner_margin(Margin::symmetric(14, 10)),
+                    .inner_margin(Margin::symmetric(16, 12)),
             )
             .show(ctx, |ui| {
                 let avail_w = ui.available_width();
-                let actions_w = 344.0_f32.min(avail_w * 0.55);
-                let left_w = (avail_w - actions_w - 14.0).max(200.0);
+                let actions_w = 376.0_f32.min(avail_w * 0.55);
+                let left_w = (avail_w - actions_w - 16.0).max(200.0);
 
                 ui.horizontal(|ui| {
                     // Left: status + thin progress bar + metrics
@@ -850,7 +850,7 @@ impl App {
                         }
 
                         let can_cancel = busy && !self.cancel.load(Ordering::Relaxed);
-                        if secondary_button(ui, "Cancel", can_cancel, 74.0).clicked() {
+                        if secondary_button(ui, "Cancel", can_cancel, 82.0).clicked() {
                             self.cancel.store(true, Ordering::Relaxed);
                             self.status = "Cancelling…".into();
                         }
@@ -859,7 +859,7 @@ impl App {
                             .output
                             .as_ref()
                             .is_some_and(|p| p.parent().is_some_and(|dir| dir.is_dir()));
-                        if secondary_button(ui, "Open folder", can_open_folder, 96.0)
+                        if secondary_button(ui, "Open folder", can_open_folder, 104.0)
                             .on_hover_text("Open output folder in Explorer")
                             .clicked()
                         {
@@ -897,12 +897,12 @@ impl App {
                             .fill(BG_SURFACE_ALT)
                             .stroke(Stroke::new(1.0_f32, BORDER))
                             .corner_radius(CornerRadius::same(CONTROL_RADIUS))
-                            .inner_margin(Margin::symmetric(12, 12))
+                            .inner_margin(Margin::symmetric(14, 15))
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
                                 ui.horizontal(|ui| {
                                     ui.vertical(|ui| {
-                                        ui.spacing_mut().item_spacing.y = 2.0;
+                                        ui.spacing_mut().item_spacing.y = 3.0;
                                         ui.label(
                                             RichText::new("Drop a recording here")
                                                 .font(font_medium(FONT_BODY))
@@ -917,7 +917,7 @@ impl App {
                                         );
                                     });
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        if secondary_button(ui, "Browse…", !busy, 88.0).clicked()
+                                        if secondary_button(ui, "Browse…", !busy, 94.0).clicked()
                                         {
                                             if let Some(p) = rfd::FileDialog::new()
                                                 .add_filter("Video", &["ts", "mts", "m2ts", "mp4"])
@@ -932,8 +932,8 @@ impl App {
                         return;
                     }
 
-                    let btn_w = 88.0;
-                    let label_w = 54.0;
+                    let btn_w = 94.0;
+                    let label_w = 58.0;
 
                     // Compact selected source row
                     ui.horizontal(|ui| {
@@ -1043,7 +1043,7 @@ impl App {
             |ui| {
                 ui.add_enabled_ui(!busy, |ui| {
                     let full_w = ui.available_width();
-                    let label_w = 88.0;
+                    let label_w = 94.0;
                     let control_w = (full_w - label_w - SPACE_SM).max(180.0);
 
                     // Row 1: Encoder (two equal-width segmented buttons)
@@ -1120,16 +1120,16 @@ impl App {
                         } else {
                             "Fast · Lower = sharper"
                         };
-                        let num_w = 44.0;
-                        let hint_w = 122.0;
-                        let slider_w = (control_w - num_w - hint_w - 16.0).max(90.0);
+                        let num_w = 48.0;
+                        let hint_w = 132.0;
+                        let slider_w = (control_w - num_w - hint_w - 18.0).max(95.0);
 
                         if modern_slider(ui, &mut self.quality, 14, 28, slider_w) {
                             self.quality_input = self.quality.to_string();
                         }
 
                         let edit_resp = ui.add_sized(
-                            Vec2::new(num_w, 28.0),
+                            Vec2::new(num_w, CONTROL_HEIGHT - 4.0),
                             egui::TextEdit::singleline(&mut self.quality_input)
                                 .font(font_regular(FONT_METRIC))
                                 .horizontal_align(Align::Center),
@@ -1516,7 +1516,7 @@ impl App {
                     ui.add_space(3.0);
                 }
 
-                self.render_log_viewer(ui, "inline_log_scroll_v3", 162.0);
+                self.render_log_viewer(ui, "inline_log_scroll_v3", 185.0);
             },
         );
 
@@ -1642,7 +1642,7 @@ impl App {
                 .fill(BG_SURFACE_ALT)
                 .stroke(Stroke::new(1.0_f32, BORDER))
                 .corner_radius(CornerRadius::same(CONTROL_RADIUS))
-                .inner_margin(Margin::symmetric(12, 22))
+                .inner_margin(Margin::symmetric(14, 26))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.vertical_centered(|ui| {

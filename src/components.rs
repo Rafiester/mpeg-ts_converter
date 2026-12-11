@@ -202,9 +202,10 @@ pub fn status_badge(ui: &mut Ui, tone: SemanticTone, text: &str) -> Response {
     let (bg, fg) = tone.colors();
     egui::Frame::new()
         .fill(bg)
-        .corner_radius(CornerRadius::same(4))
-        .inner_margin(Margin::symmetric(7, 2))
+        .corner_radius(CornerRadius::same(5))
+        .inner_margin(Margin::symmetric(9, 3))
         .show(ui, |ui| {
+            ui.set_min_height(BADGE_HEIGHT - 6.0);
             ui.label(RichText::new(text).font(font_regular(FONT_BADGE)).color(fg));
         })
         .response
@@ -219,8 +220,8 @@ pub fn metadata_chip(ui: &mut Ui, text: &str, accent: bool) {
     egui::Frame::new()
         .fill(bg)
         .stroke(Stroke::new(1.0_f32, stroke_col))
-        .corner_radius(CornerRadius::same(4))
-        .inner_margin(Margin::symmetric(6, 2))
+        .corner_radius(CornerRadius::same(5))
+        .inner_margin(Margin::symmetric(8, 3))
         .show(ui, |ui| {
             ui.label(RichText::new(text).size(FONT_HELPER).color(fg));
         });
@@ -231,15 +232,15 @@ pub fn compact_strip(ui: &mut Ui, tone: SemanticTone, title: &str, detail: Optio
     egui::Frame::new()
         .fill(bg)
         .corner_radius(CornerRadius::same(CONTROL_RADIUS))
-        .inner_margin(Margin::symmetric(10, 6))
+        .inner_margin(Margin::symmetric(12, 8))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal_top(|ui| {
-                ui.spacing_mut().item_spacing.x = 7.0;
-                let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
-                paint_tone_icon(ui.painter(), icon_rect.center(), 7.5, tone);
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
+                paint_tone_icon(ui.painter(), icon_rect.center(), 8.0, tone);
                 ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 1.0;
+                    ui.spacing_mut().item_spacing.y = 2.0;
                     ui.label(RichText::new(title).font(font_medium(FONT_LABEL)).color(fg));
                     if let Some(d) = detail {
                         ui.label(RichText::new(d).size(FONT_HELPER).color(fg));
@@ -259,7 +260,7 @@ pub fn primary_button(ui: &mut Ui, label: &str, enabled: bool) -> Response {
             },
         ))
         .corner_radius(CornerRadius::same(CONTROL_RADIUS))
-        .min_size(Vec2::new(114.0, CONTROL_HEIGHT));
+        .min_size(Vec2::new(132.0, CONTROL_HEIGHT));
 
         if enabled {
             btn = btn.fill(PRIMARY).stroke(Stroke::NONE);
@@ -335,7 +336,7 @@ pub fn segmented_encoder_button(
     available: bool,
     label: &str,
 ) -> Response {
-    let desired = Vec2::new(width.max(96.0), CONTROL_HEIGHT);
+    let desired = Vec2::new(width.max(108.0), ENCODER_HEIGHT);
     let sense = if enabled {
         Sense::click()
     } else {
@@ -379,8 +380,8 @@ pub fn segmented_encoder_button(
         font_light(FONT_LABEL)
     };
     let galley = ui.fonts(|f| f.layout_no_wrap(label.to_owned(), font, text_col));
-    let dot_r = 3.2_f32;
-    let total_w = dot_r * 2.0 + 7.0 + galley.size().x;
+    let dot_r = 3.8_f32;
+    let total_w = dot_r * 2.0 + 8.0 + galley.size().x;
     let start_x = rect.center().x - total_w * 0.5;
     let dot_center = Pos2::new(start_x + dot_r, rect.center().y);
     let dot_col = if !available {
@@ -393,7 +394,7 @@ pub fn segmented_encoder_button(
     p.circle_filled(dot_center, dot_r, dot_col);
     p.galley(
         Pos2::new(
-            start_x + dot_r * 2.0 + 7.0,
+            start_x + dot_r * 2.0 + 8.0,
             rect.center().y - galley.size().y * 0.5,
         ),
         galley,
@@ -433,8 +434,8 @@ pub fn modern_slider(ui: &mut Ui, value: &mut u32, min: u32, max: u32, width: f3
 
     let p = ui.painter();
     let track_rect = Rect::from_min_max(
-        Pos2::new(track_left, cy - 2.5),
-        Pos2::new(track_right, cy + 2.5),
+        Pos2::new(track_left, cy - 3.0),
+        Pos2::new(track_right, cy + 3.0),
     );
     p.rect_filled(track_rect, CornerRadius::same(3), BORDER);
 
@@ -444,13 +445,13 @@ pub fn modern_slider(ui: &mut Ui, value: &mut u32, min: u32, max: u32, width: f3
         PRIMARY_DISABLED_FG
     };
     let filled_rect = Rect::from_min_max(
-        Pos2::new(track_left, cy - 2.5),
-        Pos2::new(thumb_x, cy + 2.5),
+        Pos2::new(track_left, cy - 3.0),
+        Pos2::new(thumb_x, cy + 3.0),
     );
     p.rect_filled(filled_rect, CornerRadius::same(3), fill_col);
 
     let active = resp.hovered() || resp.dragged();
-    let thumb_r = if active && ui.is_enabled() { 7.0 } else { 6.5 };
+    let thumb_r = if active && ui.is_enabled() { 8.0 } else { 7.5 };
     let thumb_center = Pos2::new(thumb_x, cy);
     p.circle_filled(
         Pos2::new(thumb_x, cy + 1.0),
@@ -488,9 +489,9 @@ pub fn modern_checkbox(
         PRIMARY_DISABLED_FG
     };
     let galley = ui.fonts(|f| f.layout_no_wrap(label.to_owned(), font, text_col));
-    let box_sz = 16.0;
-    let total_w = box_sz + 7.0 + galley.size().x;
-    let total_h = CONTROL_HEIGHT.min(26.0);
+    let box_sz = 18.0;
+    let total_w = box_sz + 8.0 + galley.size().x;
+    let total_h = CONTROL_HEIGHT.min(28.0);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(total_w, total_h), Sense::click());
 
     if resp.clicked() && ui.is_enabled() {
@@ -515,18 +516,18 @@ pub fn modern_checkbox(
         };
         p.rect_filled(box_rect, CornerRadius::same(4), fill);
         let c = box_rect.center();
-        let ck = Stroke::new(1.9_f32, Color32::WHITE);
+        let ck = Stroke::new(2.0_f32, Color32::WHITE);
         p.line_segment(
             [
-                Pos2::new(c.x - 4.0, c.y + 0.2),
-                Pos2::new(c.x - 1.2, c.y + 3.2),
+                Pos2::new(c.x - 4.5, c.y + 0.3),
+                Pos2::new(c.x - 1.3, c.y + 3.6),
             ],
             ck,
         );
         p.line_segment(
             [
-                Pos2::new(c.x - 1.2, c.y + 3.2),
-                Pos2::new(c.x + 4.2, c.y - 3.0),
+                Pos2::new(c.x - 1.3, c.y + 3.6),
+                Pos2::new(c.x + 4.8, c.y - 3.4),
             ],
             ck,
         );
@@ -558,7 +559,7 @@ pub fn modern_checkbox(
 
     p.galley(
         Pos2::new(
-            box_rect.right() + 7.0,
+            box_rect.right() + 8.0,
             rect.center().y - galley.size().y * 0.5,
         ),
         galley,
@@ -604,11 +605,11 @@ pub fn file_name_field(ui: &mut Ui, path: Option<&Path>, placeholder: &str, widt
         .fill(BG_SURFACE_ALT)
         .stroke(Stroke::new(1.0_f32, BORDER))
         .corner_radius(CornerRadius::same(CONTROL_RADIUS))
-        .inner_margin(Margin::symmetric(9, 6))
+        .inner_margin(Margin::symmetric(10, 7))
         .show(ui, |ui| {
             ui.set_min_width(width.max(80.0));
             ui.set_max_width(width.max(80.0));
-            ui.set_min_height(CONTROL_HEIGHT - 12.0);
+            ui.set_min_height(CONTROL_HEIGHT - 14.0);
             let rich = if path.is_some() {
                 RichText::new(display)
                     .font(font_regular(FONT_LABEL))
@@ -625,20 +626,20 @@ pub fn file_name_field(ui: &mut Ui, path: Option<&Path>, placeholder: &str, widt
     }
 }
 
-/// Thin 6px modern progress bar (blue converting, green complete, red failed).
+/// Thin 8px modern progress bar (blue converting, green complete, red failed).
 pub fn thin_progress_bar(ui: &mut Ui, fraction: f32, fill_color: Color32) {
     let frac = fraction.clamp(0.0, 1.0);
-    let desired = Vec2::new(ui.available_width(), 6.0);
+    let desired = Vec2::new(ui.available_width(), 8.0);
     let (rect, _) = ui.allocate_exact_size(desired, Sense::hover());
     let p = ui.painter();
-    p.rect_filled(rect, CornerRadius::same(3), NEUTRAL_BG);
+    p.rect_filled(rect, CornerRadius::same(4), NEUTRAL_BG);
     if frac > 0.0 {
         let filled = Rect::from_min_size(rect.min, Vec2::new(rect.width() * frac, rect.height()));
-        p.rect_filled(filled, CornerRadius::same(3), fill_color);
+        p.rect_filled(filled, CornerRadius::same(4), fill_color);
     }
 }
 
-/// Compact 29px structured validation row with painted icon, label, status badge,
+/// Compact 35px structured validation row with painted icon, label, status badge,
 /// hover tooltip, and click-to-expand detail.
 pub fn compact_validation_row(
     ui: &mut Ui,
@@ -655,14 +656,15 @@ pub fn compact_validation_row(
         .fill(BG_SURFACE_ALT)
         .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
         .corner_radius(CornerRadius::same(CONTROL_RADIUS))
-        .inner_margin(Margin::symmetric(8, 5))
+        .inner_margin(Margin::symmetric(10, 6))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
+            ui.set_min_height(VALIDATION_ROW_HEIGHT - 12.0);
             let row_click = ui
                 .horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 7.0;
-                    let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
-                    paint_tone_icon(ui.painter(), icon_rect.center(), 7.5, tone);
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
+                    paint_tone_icon(ui.painter(), icon_rect.center(), 8.0, tone);
 
                     let lbl = ui.add(
                         egui::Label::new(
