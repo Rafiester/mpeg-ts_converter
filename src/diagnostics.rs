@@ -1,0 +1,1201 @@
+use crate::pipeline::{format_clock, hidden_command, parse_fps, wait_cancel, Job};
+use serde_json::{json, Value};
+use std::{
+    env, fs,
+    io::{Read, Write},
+    path::{Path, PathBuf},
+    process::Stdio,
+    sync::atomic::AtomicBool,
+    thread,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+const MPEGTS_WRAP_THRESHOLD_SECS: f64 = 80_000.0; // 2^33 / 90000 ≈ 95443.718 s
+
+#[derive(Clone, Debug)]
+pub struct PacketRecord {
+    pub index: usize,
+    pub stream_index: i64,
+    pub codec_type: String,
+    pub pts: Option<i64>,
+    pub pts_time: Option<f64>,
+    pub dts: Option<i64>,
+    pub dts_time: Option<f64>,
+    pub duration: Option<i64>,
+    pub duration_time: Option<f64>,
+    pub size: String,
+    pub pos: String,
+    pub flags: String,
+    pub skip_samples: u64,
+    pub discard_padding: u64,
+    pub side_data_summary: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct StreamTimeline {
+    pub stream_index: Option<i64>,
+    pub codec_name: String,
+    pub time_base: String,
+    pub container_start_time: Option<f64>,
+    pub container_duration: Option<f64>,
+    pub width: Option<u64>,
+    pub height: Option<u64>,
+    pub r_frame_rate: Option<String>,
+    pub avg_frame_rate: Option<String>,
+    pub nominal_fps: Option<f64>,
+    pub sample_rate: Option<u64>,
+    pub channels: Option<u64>,
+    pub channel_layout: Option<String>,
+    pub initial_padding: u64,
+
+    pub packet_count: usize,
+    pub missing_pts_count: usize,
+    pub missing_dts_count: usize,
+    pub corrupt_packet_count: usize,
+    pub discard_packet_count: usize,
+    pub total_skip_samples: u64,
+    pub total_discard_padding: u64,
+
+    pub dts_monotonic: bool,
+    pub dts_non_monotonic_count: usize,
+    pub bframe_pts_reorder_count: usize,
+    pub discontinuity_count: usize,
+    pub wraparound_detected: bool,
+
+    pub first_pts_time: Option<f64>,
+    pub last_pts_time: Option<f64>,
+    pub last_pts_plus_dur: Option<f64>,
+    pub effective_start: Option<f64>,
+    pub effective_end: Option<f64>,
+    pub effective_duration: Option<f64>,
+    pub total_packet_duration_sum: f64,
+    pub estimated_missing_intervals_count: usize,
+    pub estimated_missing_duration_secs: f64,
+}
+
+#[derive(Clone, Debug)]
+pub struct CheckpointRow {
+    pub label: &'static str,
+    pub target_time: f64,
+    pub video_pts: Option<f64>,
+    pub audio_pts: Option<f64>,
+    pub av_offset: Option<f64>,
+    pub video_frames_covered: usize,
+    pub video_expected_frames: Option<f64>,
+    pub audio_duration_covered: f64,
+    pub audio_coverage_diff: f64,
+}
+
+#[derive(Clone, Debug)]
+pub struct MediaAnalysis {
+    pub path: String,
+    pub format_name: String,
+    pub container_start_time: Option<f64>,
+    pub container_duration: Option<f64>,
+    pub video: Option<StreamTimeline>,
+    pub audio: Option<StreamTimeline>,
+    /// Sign convention: Audio_start - Video_start (+ = audio starts later than video)
+    pub initial_av_offset: Option<f64>,
+    /// Sign convention: Audio_end - Video_end (+ = audio ends later, - = audio ends earlier)
+    pub final_av_boundary_diff: Option<f64>,
+    /// Sign convention: Video_effective_duration - Audio_effective_duration
+    pub effective_duration_diff_v_minus_a: Option<f64>,
+    pub checkpoints: Vec<CheckpointRow>,
+}
+
+pub fn create_diagnostic_dir() -> Result<PathBuf, String> {
+    let base = env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+        .or_else(|| env::current_dir().ok())
+        .ok_or("Could not determine logs directory")?;
+
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let stamp = format_utc_timestamp(secs);
+    let dir = base.join("logs").join(format!("conversion_{stamp}"));
+    fs::create_dir_all(&dir).map_err(|e| format!("Cannot create diagnostic folder: {e}"))?;
+    Ok(dir)
+}
+
+fn format_utc_timestamp(epoch_secs: u64) -> String {
+    // Civil date from Unix timestamp (Howard Hinnant's algorithm)
+    let days = (epoch_secs / 86400) as i64;
+    let rem = epoch_secs % 86400;
+    let hh = rem / 3600;
+    let mm = (rem % 3600) / 60;
+    let ss = rem % 60;
+
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+
+    format!("{year:04}{m:02}{d:02}_{hh:02}{mm:02}{ss:02}")
+}
+
+pub fn capture_versions(ffmpeg: &Path, ffprobe: &Path) -> String {
+    let mut out = String::new();
+    for (label, exe) in [("FFmpeg", ffmpeg), ("FFprobe", ffprobe)] {
+        out.push_str(&format!("=== {label} ({}) ===\n", exe.display()));
+        match hidden_command(exe)
+            .arg("-version")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+        {
+            Ok(res) => {
+                out.push_str(&String::from_utf8_lossy(&res.stdout));
+                if !res.stderr.is_empty() {
+                    out.push_str("\n[stderr]\n");
+                    out.push_str(&String::from_utf8_lossy(&res.stderr));
+                }
+            }
+            Err(e) => out.push_str(&format!("Failed to execute: {e}\n")),
+        }
+        out.push('\n');
+    }
+    out
+}
+
+pub fn format_command_file(ffmpeg: &Path, args: &[String]) -> String {
+    let mut one_line = quote_arg(&ffmpeg.display().to_string());
+    for a in args {
+        one_line.push(' ');
+        one_line.push_str(&quote_arg(a));
+    }
+    let mut text = String::new();
+    text.push_str("# One-line command\n");
+    text.push_str(&one_line);
+    text.push_str("\n\n# Arguments (one per line)\n");
+    text.push_str(&ffmpeg.display().to_string());
+    text.push('\n');
+    for a in args {
+        text.push_str("  ");
+        text.push_str(a);
+        text.push('\n');
+    }
+    text
+}
+
+fn quote_arg(s: &str) -> String {
+    if s.contains([' ', '\t', '"']) {
+        format!("\"{}\"", s.replace('"', "\\\""))
+    } else {
+        s.to_owned()
+    }
+}
+
+/// Probe full packets JSON from FFprobe, strictly capturing stdout separately from stderr.
+pub fn probe_packets(
+    ffprobe_exe: &Path,
+    path: &Path,
+    cancel: &AtomicBool,
+) -> Result<(Vec<PacketRecord>, String), String> {
+    let mut child = hidden_command(ffprobe_exe)
+        .args([
+            "-v",
+            "warning",
+            "-probesize",
+            "100M",
+            "-analyzeduration",
+            "100M",
+            "-show_packets",
+            "-of",
+            "json",
+        ])
+        .arg(path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("FFprobe packet scan unavailable: {e}"))?;
+
+    let mut stdout = child.stdout.take().ok_or("Missing FFprobe stdout")?;
+    let mut stderr = child.stderr.take().ok_or("Missing FFprobe stderr")?;
+
+    let out_handle = thread::spawn(move || {
+        let mut buf = Vec::new();
+        stdout.read_to_end(&mut buf).map(|_| buf)
+    });
+    let err_handle = thread::spawn(move || {
+        let mut buf = Vec::new();
+        stderr.read_to_end(&mut buf).map(|_| buf)
+    });
+
+    let status = wait_cancel(&mut child, cancel);
+    let out = out_handle
+        .join()
+        .map_err(|_| "FFprobe packet stdout reader failed".to_owned())?
+        .map_err(|e| e.to_string())?;
+    let err = err_handle
+        .join()
+        .map_err(|_| "FFprobe packet stderr reader failed".to_owned())?
+        .map_err(|e| e.to_string())?;
+
+    let stderr_str = String::from_utf8_lossy(&err).into_owned();
+    if !status?.success() {
+        return Err(format!("FFprobe packet scan failed: {}", stderr_str.trim()));
+    }
+
+    let val: Value =
+        serde_json::from_slice(&out).map_err(|e| format!("Invalid FFprobe packets JSON: {e}"))?;
+    let empty = Vec::new();
+    let arr = val["packets"].as_array().unwrap_or(&empty);
+
+    let mut records = Vec::with_capacity(arr.len());
+    for (idx, p) in arr.iter().enumerate() {
+        let mut skip_samples = 0_u64;
+        let mut discard_padding = 0_u64;
+        let mut sd_parts = Vec::new();
+        if let Some(sds) = p["side_data_list"].as_array() {
+            for sd in sds {
+                let kind = sd["side_data_type"].as_str().unwrap_or("unknown");
+                if let Some(sk) = sd["skip_samples"].as_u64() {
+                    skip_samples += sk;
+                }
+                if let Some(dp) = sd["discard_padding"].as_u64() {
+                    discard_padding += dp;
+                }
+                if kind == "Skip Samples" {
+                    sd_parts.push(format!(
+                        "skip_samples={};discard_padding={}",
+                        sd["skip_samples"].as_u64().unwrap_or(0),
+                        sd["discard_padding"].as_u64().unwrap_or(0)
+                    ));
+                } else {
+                    sd_parts.push(kind.to_owned());
+                }
+            }
+        }
+
+        records.push(PacketRecord {
+            index: idx,
+            stream_index: p["stream_index"].as_i64().unwrap_or(-1),
+            codec_type: p["codec_type"].as_str().unwrap_or("unknown").to_owned(),
+            pts: p["pts"].as_i64(),
+            pts_time: parse_f64(&p["pts_time"]),
+            dts: p["dts"].as_i64(),
+            dts_time: parse_f64(&p["dts_time"]),
+            duration: p["duration"].as_i64(),
+            duration_time: parse_f64(&p["duration_time"]),
+            size: p["size"].as_str().unwrap_or("").to_owned(),
+            pos: p["pos"].as_str().unwrap_or("").to_owned(),
+            flags: p["flags"].as_str().unwrap_or("").to_owned(),
+            skip_samples,
+            discard_padding,
+            side_data_summary: sd_parts.join("|"),
+        });
+    }
+
+    Ok((records, stderr_str))
+}
+
+pub fn write_packets_csv(path: &Path, packets: &[PacketRecord]) -> Result<(), String> {
+    let file = fs::File::create(path).map_err(|e| format!("Cannot write CSV: {e}"))?;
+    let mut w = std::io::BufWriter::new(file);
+    writeln!(
+        w,
+        "packet_index,stream_index,codec_type,pts,pts_time,dts,dts_time,duration,duration_time,size,pos,flags,skip_samples,discard_padding,side_data"
+    )
+    .map_err(|e| e.to_string())?;
+
+    for p in packets {
+        writeln!(
+            w,
+            "{},{},{},{},{},{},{},{},{},{},{},{},{},{},\"{}\"",
+            p.index,
+            p.stream_index,
+            p.codec_type,
+            opt_i64(p.pts),
+            opt_f64(p.pts_time),
+            opt_i64(p.dts),
+            opt_f64(p.dts_time),
+            opt_i64(p.duration),
+            opt_f64(p.duration_time),
+            p.size,
+            p.pos,
+            p.flags,
+            p.skip_samples,
+            p.discard_padding,
+            p.side_data_summary.replace('"', "\"\"")
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    w.flush().map_err(|e| e.to_string())
+}
+
+pub fn analyze_media(path: &Path, meta: &Value, packets: &[PacketRecord]) -> MediaAnalysis {
+    let format_name = meta["format"]["format_name"]
+        .as_str()
+        .unwrap_or("unknown")
+        .to_owned();
+    let container_start_time = parse_f64(&meta["format"]["start_time"]);
+    let container_duration = parse_f64(&meta["format"]["duration"]);
+
+    let empty = Vec::new();
+    let streams = meta["streams"].as_array().unwrap_or(&empty);
+    let v_meta = streams.iter().find(|s| s["codec_type"] == "video");
+    let a_meta = streams.iter().find(|s| s["codec_type"] == "audio");
+
+    let v_stream_idx = v_meta.and_then(|s| s["index"].as_i64());
+    let a_stream_idx = a_meta.and_then(|s| s["index"].as_i64());
+
+    let v_packets: Vec<&PacketRecord> = packets
+        .iter()
+        .filter(|p| {
+            p.codec_type == "video" && v_stream_idx.map_or(true, |idx| p.stream_index == idx)
+        })
+        .collect();
+    let a_packets: Vec<&PacketRecord> = packets
+        .iter()
+        .filter(|p| {
+            p.codec_type == "audio" && a_stream_idx.map_or(true, |idx| p.stream_index == idx)
+        })
+        .collect();
+
+    let video = v_meta.map(|m| analyze_stream(m, &v_packets, true));
+    let audio = a_meta.map(|m| analyze_stream(m, &a_packets, false));
+
+    let initial_av_offset = match (&video, &audio) {
+        (Some(v), Some(a)) => match (v.effective_start, a.effective_start) {
+            (Some(vs), Some(as_)) => Some(as_ - vs),
+            _ => None,
+        },
+        _ => None,
+    };
+
+    let final_av_boundary_diff = match (&video, &audio) {
+        (Some(v), Some(a)) => match (v.effective_end, a.effective_end) {
+            (Some(ve), Some(ae)) => Some(ae - ve),
+            _ => None,
+        },
+        _ => None,
+    };
+
+    let effective_duration_diff_v_minus_a = match (&video, &audio) {
+        (Some(v), Some(a)) => match (v.effective_duration, a.effective_duration) {
+            (Some(vd), Some(ad)) => Some(vd - ad),
+            _ => None,
+        },
+        _ => None,
+    };
+
+    let checkpoints = compute_checkpoints(video.as_ref(), audio.as_ref(), &v_packets, &a_packets);
+
+    MediaAnalysis {
+        path: path.display().to_string(),
+        format_name,
+        container_start_time,
+        container_duration,
+        video,
+        audio,
+        initial_av_offset,
+        final_av_boundary_diff,
+        effective_duration_diff_v_minus_a,
+        checkpoints,
+    }
+}
+
+fn analyze_stream(meta: &Value, packets: &[&PacketRecord], is_video: bool) -> StreamTimeline {
+    let stream_index = meta["index"].as_i64();
+    let codec_name = meta["codec_name"].as_str().unwrap_or("unknown").to_owned();
+    let time_base = meta["time_base"].as_str().unwrap_or("unknown").to_owned();
+    let container_start_time = parse_f64(&meta["start_time"]);
+    let container_duration = parse_f64(&meta["duration"]);
+
+    let width = meta["width"].as_u64();
+    let height = meta["height"].as_u64();
+    let r_frame_rate = meta["r_frame_rate"].as_str().map(str::to_owned);
+    let avg_frame_rate = meta["avg_frame_rate"].as_str().map(str::to_owned);
+    let nominal_fps = r_frame_rate
+        .as_deref()
+        .and_then(parse_fps)
+        .or_else(|| avg_frame_rate.as_deref().and_then(parse_fps));
+
+    let sample_rate = meta["sample_rate"]
+        .as_str()
+        .and_then(|s| s.parse::<u64>().ok());
+    let channels = meta["channels"].as_u64();
+    let channel_layout = meta["channel_layout"].as_str().map(str::to_owned);
+    let initial_padding = meta["initial_padding"].as_u64().unwrap_or(0);
+
+    let mut missing_pts_count = 0usize;
+    let mut missing_dts_count = 0usize;
+    let mut corrupt_packet_count = 0usize;
+    let mut discard_packet_count = 0usize;
+    let mut total_skip_samples = 0u64;
+    let mut total_discard_padding = 0u64;
+    let mut dts_non_monotonic_count = 0usize;
+    let mut bframe_pts_reorder_count = 0usize;
+    let mut discontinuity_count = 0usize;
+    let mut wraparound_detected = false;
+
+    let expected_step = if is_video {
+        nominal_fps.map(|f| 1.0 / f).unwrap_or(1.0 / 30.0)
+    } else {
+        sample_rate.map(|sr| 1024.0 / sr as f64).unwrap_or(0.021333)
+    };
+
+    let mut prev_dts: Option<f64> = None;
+    let mut prev_pts_decode_order: Option<f64> = None;
+    let mut total_packet_duration_sum = 0.0_f64;
+
+    // Collect valid presentation intervals: (pts_time, duration_time, is_discard, skip_samples, discard_padding)
+    let mut pres_packets: Vec<(f64, f64, bool, u64, u64)> = Vec::with_capacity(packets.len());
+
+    for p in packets {
+        if p.pts_time.is_none() {
+            missing_pts_count += 1;
+        }
+        if p.dts_time.is_none() {
+            missing_dts_count += 1;
+        }
+        if p.flags.contains('C') {
+            corrupt_packet_count += 1;
+        }
+        let is_discard = p.flags.contains('D');
+        if is_discard {
+            discard_packet_count += 1;
+        }
+        total_skip_samples += p.skip_samples;
+        total_discard_padding += p.discard_padding;
+
+        // DTS monotonicity and discontinuity checks in decode order
+        if let Some(dts) = p.dts_time {
+            if let Some(pd) = prev_dts {
+                let delta = dts - pd;
+                if delta < -MPEGTS_WRAP_THRESHOLD_SECS {
+                    wraparound_detected = true;
+                    discontinuity_count += 1;
+                } else if delta < -0.0005 {
+                    dts_non_monotonic_count += 1;
+                    if delta < -0.5 {
+                        discontinuity_count += 1;
+                    }
+                } else if delta > (expected_step * 4.0).max(0.25) {
+                    discontinuity_count += 1;
+                }
+            }
+            prev_dts = Some(dts);
+        }
+
+        // Track B-frame PTS reordering (in decode order, PTS < prev_pts while DTS is monotonic)
+        if let Some(pts) = p.pts_time {
+            if let Some(pp) = prev_pts_decode_order {
+                if pts < pp - 0.0005 {
+                    bframe_pts_reorder_count += 1;
+                }
+            }
+            prev_pts_decode_order = Some(pts);
+
+            let dur = p
+                .duration_time
+                .filter(|d| *d > 0.0 && *d < 10.0)
+                .unwrap_or(expected_step);
+            if !is_discard {
+                total_packet_duration_sum += dur;
+            }
+            pres_packets.push((pts, dur, is_discard, p.skip_samples, p.discard_padding));
+        }
+    }
+
+    // Sort by PTS (presentation order) so B-frame reordering does not create false gaps!
+    pres_packets.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    let first_pts_time = pres_packets.first().map(|x| x.0);
+    let last_pts_time = pres_packets.last().map(|x| x.0);
+    let last_pts_plus_dur = pres_packets.last().map(|x| x.0 + x.1);
+
+    // Effective presentation start/end accounting for AAC priming skip_samples & discard_padding
+    let sr = sample_rate.unwrap_or(48_000) as f64;
+    let first_non_discard = pres_packets
+        .iter()
+        .find(|x| !x.2)
+        .or_else(|| pres_packets.first());
+    let effective_start = first_non_discard.map(|x| {
+        if !is_video && x.3 > 0 {
+            x.0 + (x.3 as f64 / sr)
+        } else {
+            x.0
+        }
+    });
+    let effective_end = pres_packets.last().map(|x| {
+        let raw_end = x.0 + x.1;
+        if !is_video && x.4 > 0 {
+            (raw_end - (x.4 as f64 / sr)).max(x.0)
+        } else {
+            raw_end
+        }
+    });
+    let effective_duration = match (effective_start, effective_end) {
+        (Some(s), Some(e)) if e >= s => Some(e - s),
+        _ => None,
+    };
+
+    // Estimate missing intervals in presentation order
+    let gap_threshold = (expected_step * 1.75).max(0.050);
+    let mut estimated_missing_intervals_count = 0usize;
+    let mut estimated_missing_duration_secs = 0.0_f64;
+    for pair in pres_packets.windows(2) {
+        let prev_end = pair[0].0 + pair[0].1;
+        let next_start = pair[1].0;
+        let gap = next_start - prev_end;
+        if gap > gap_threshold && gap < MPEGTS_WRAP_THRESHOLD_SECS {
+            estimated_missing_intervals_count += 1;
+            estimated_missing_duration_secs += gap;
+        }
+    }
+
+    StreamTimeline {
+        stream_index,
+        codec_name,
+        time_base,
+        container_start_time,
+        container_duration,
+        width,
+        height,
+        r_frame_rate,
+        avg_frame_rate,
+        nominal_fps,
+        sample_rate,
+        channels,
+        channel_layout,
+        initial_padding,
+        packet_count: packets.len(),
+        missing_pts_count,
+        missing_dts_count,
+        corrupt_packet_count,
+        discard_packet_count,
+        total_skip_samples,
+        total_discard_padding,
+        dts_monotonic: dts_non_monotonic_count == 0,
+        dts_non_monotonic_count,
+        bframe_pts_reorder_count,
+        discontinuity_count,
+        wraparound_detected,
+        first_pts_time,
+        last_pts_time,
+        last_pts_plus_dur,
+        effective_start,
+        effective_end,
+        effective_duration,
+        total_packet_duration_sum,
+        estimated_missing_intervals_count,
+        estimated_missing_duration_secs,
+    }
+}
+
+fn compute_checkpoints(
+    video: Option<&StreamTimeline>,
+    audio: Option<&StreamTimeline>,
+    v_packets: &[&PacketRecord],
+    a_packets: &[&PacketRecord],
+) -> Vec<CheckpointRow> {
+    let (Some(v), Some(vs), Some(ve)) = (
+        video,
+        video.and_then(|s| s.effective_start),
+        video.and_then(|s| s.effective_end),
+    ) else {
+        return Vec::new();
+    };
+    let span = (ve - vs).max(0.0);
+    if span <= 0.0 {
+        return Vec::new();
+    }
+
+    let mut v_pts: Vec<f64> = v_packets.iter().filter_map(|p| p.pts_time).collect();
+    v_pts.sort_by(f64::total_cmp);
+
+    let a_step = audio
+        .and_then(|a| a.sample_rate)
+        .map(|sr| 1024.0 / sr as f64)
+        .unwrap_or(0.021333);
+    let mut a_pts: Vec<(f64, f64)> = a_packets
+        .iter()
+        .filter(|p| !p.flags.contains('D'))
+        .filter_map(|p| {
+            let pts = p.pts_time?;
+            let dur = p
+                .duration_time
+                .filter(|d| *d > 0.0 && *d < 5.0)
+                .unwrap_or(a_step);
+            Some((pts, dur))
+        })
+        .collect();
+    a_pts.sort_by(|x, y| x.0.total_cmp(&y.0));
+
+    let fractions: [(&str, f64); 5] = [
+        ("Beginning (0%)", 0.0),
+        ("25%", 0.25),
+        ("50%", 0.50),
+        ("75%", 0.75),
+        ("End (100%)", 1.0),
+    ];
+
+    let mut rows = Vec::with_capacity(5);
+    for (label, frac) in fractions {
+        let target = vs + span * frac;
+        let nearest_v = nearest_time(&v_pts, target);
+        let nearest_a = nearest_pair_time(&a_pts, target);
+        let av_offset = match (nearest_v, nearest_a) {
+            (Some(vp), Some(ap)) => Some(ap - vp),
+            _ => None,
+        };
+
+        let video_frames_covered = v_pts.partition_point(|&t| t <= target + 0.0005);
+        let elapsed = (target - vs).max(0.0);
+        let video_expected_frames = v.nominal_fps.map(|fps| elapsed * fps);
+
+        let audio_duration_covered: f64 = a_pts
+            .iter()
+            .take_while(|(t, _)| *t <= target + 0.0005)
+            .map(|(_, d)| *d)
+            .sum();
+        let audio_start = audio.and_then(|a| a.effective_start).unwrap_or(vs);
+        let audio_expected = (target - audio_start).max(0.0);
+        let audio_coverage_diff = audio_duration_covered - audio_expected;
+
+        rows.push(CheckpointRow {
+            label,
+            target_time: target,
+            video_pts: nearest_v,
+            audio_pts: nearest_a,
+            av_offset,
+            video_frames_covered,
+            video_expected_frames,
+            audio_duration_covered,
+            audio_coverage_diff,
+        });
+    }
+    rows
+}
+
+fn nearest_time(sorted: &[f64], target: f64) -> Option<f64> {
+    if sorted.is_empty() {
+        return None;
+    }
+    let idx = sorted.partition_point(|&x| x < target);
+    if idx == 0 {
+        Some(sorted[0])
+    } else if idx >= sorted.len() {
+        Some(sorted[sorted.len() - 1])
+    } else {
+        let lo = sorted[idx - 1];
+        let hi = sorted[idx];
+        Some(if (target - lo).abs() <= (hi - target).abs() {
+            lo
+        } else {
+            hi
+        })
+    }
+}
+
+fn nearest_pair_time(sorted: &[(f64, f64)], target: f64) -> Option<f64> {
+    if sorted.is_empty() {
+        return None;
+    }
+    let idx = sorted.partition_point(|&(x, _)| x < target);
+    if idx == 0 {
+        Some(sorted[0].0)
+    } else if idx >= sorted.len() {
+        Some(sorted[sorted.len() - 1].0)
+    } else {
+        let lo = sorted[idx - 1].0;
+        let hi = sorted[idx].0;
+        Some(if (target - lo).abs() <= (hi - target).abs() {
+            lo
+        } else {
+            hi
+        })
+    }
+}
+
+pub fn build_timestamp_analysis_json(
+    input: &MediaAnalysis,
+    output: Option<&MediaAnalysis>,
+) -> Value {
+    json!({
+        "sign_convention": {
+            "av_offset": "audio_time - video_time (positive = audio later than video; negative = audio earlier than video)",
+            "final_av_boundary_diff": "audio_effective_end - video_effective_end (negative = audio ends before video)",
+            "effective_duration_diff_v_minus_a": "video_effective_duration - audio_effective_duration"
+        },
+        "disclaimer": "Timestamp alignment, frame coverage, and audio sample coverage cannot prove semantic lip synchronization (e.g. spoken audio matching mouth movement).",
+        "input": media_to_json(input),
+        "output": output.map(media_to_json),
+        "comparison": output.map(|out| {
+            let src_diff = input.effective_duration_diff_v_minus_a;
+            let out_diff = out.effective_duration_diff_v_minus_a;
+            let source_already_had_diff = match (src_diff, out_diff) {
+                (Some(s), Some(o)) => s.abs() > 0.15 && (s - o).abs() < 0.15,
+                _ => false,
+            };
+            json!({
+                "source_v_minus_a_secs": src_diff,
+                "output_v_minus_a_secs": out_diff,
+                "delta_introduced_secs": match (src_diff, out_diff) {
+                    (Some(s), Some(o)) => Some(o - s),
+                    _ => None,
+                },
+                "source_already_contained_duration_difference": source_already_had_diff
+            })
+        })
+    })
+}
+
+fn media_to_json(m: &MediaAnalysis) -> Value {
+    json!({
+        "path": m.path,
+        "format_name": m.format_name,
+        "container_start_time": m.container_start_time,
+        "container_duration": m.container_duration,
+        "initial_av_offset": m.initial_av_offset,
+        "final_av_boundary_diff": m.final_av_boundary_diff,
+        "effective_duration_diff_v_minus_a": m.effective_duration_diff_v_minus_a,
+        "video": m.video.as_ref().map(stream_to_json),
+        "audio": m.audio.as_ref().map(stream_to_json),
+        "checkpoints": m.checkpoints.iter().map(|c| json!({
+            "label": c.label,
+            "target_time": c.target_time,
+            "video_pts": c.video_pts,
+            "audio_pts": c.audio_pts,
+            "av_offset": c.av_offset,
+            "video_frames_covered": c.video_frames_covered,
+            "video_expected_frames": c.video_expected_frames,
+            "audio_duration_covered": c.audio_duration_covered,
+            "audio_coverage_diff": c.audio_coverage_diff,
+        })).collect::<Vec<_>>()
+    })
+}
+
+fn stream_to_json(s: &StreamTimeline) -> Value {
+    json!({
+        "stream_index": s.stream_index,
+        "codec_name": s.codec_name,
+        "time_base": s.time_base,
+        "container_start_time": s.container_start_time,
+        "container_duration": s.container_duration,
+        "width": s.width,
+        "height": s.height,
+        "r_frame_rate": s.r_frame_rate,
+        "avg_frame_rate": s.avg_frame_rate,
+        "nominal_fps": s.nominal_fps,
+        "sample_rate": s.sample_rate,
+        "channels": s.channels,
+        "channel_layout": s.channel_layout,
+        "initial_padding": s.initial_padding,
+        "packet_count": s.packet_count,
+        "missing_pts_count": s.missing_pts_count,
+        "missing_dts_count": s.missing_dts_count,
+        "corrupt_packet_count": s.corrupt_packet_count,
+        "discard_packet_count": s.discard_packet_count,
+        "total_skip_samples": s.total_skip_samples,
+        "total_discard_padding": s.total_discard_padding,
+        "dts_monotonic": s.dts_monotonic,
+        "dts_non_monotonic_count": s.dts_non_monotonic_count,
+        "bframe_pts_reorder_count": s.bframe_pts_reorder_count,
+        "discontinuity_count": s.discontinuity_count,
+        "wraparound_detected": s.wraparound_detected,
+        "first_pts_time": s.first_pts_time,
+        "last_pts_time": s.last_pts_time,
+        "last_pts_plus_dur": s.last_pts_plus_dur,
+        "effective_start": s.effective_start,
+        "effective_end": s.effective_end,
+        "effective_duration": s.effective_duration,
+        "total_packet_duration_sum": s.total_packet_duration_sum,
+        "estimated_missing_intervals_count": s.estimated_missing_intervals_count,
+        "estimated_missing_duration_secs": s.estimated_missing_duration_secs,
+    })
+}
+
+pub fn format_sync_report(input: &MediaAnalysis, output: Option<&MediaAnalysis>) -> String {
+    let mut r = String::new();
+    r.push_str("============================================================\n");
+    r.push_str("TS REBUILD — DETAILED A/V SYNCHRONIZATION REPORT\n");
+    r.push_str("============================================================\n\n");
+    r.push_str("SIGN CONVENTION:\n");
+    r.push_str("  - Initial A/V offset        = Audio_start - Video_start\n");
+    r.push_str(
+        "    (+ positive: audio starts LATER than video; - negative: audio starts EARLIER)\n",
+    );
+    r.push_str("  - Final A/V boundary diff   = Audio_end - Video_end\n");
+    r.push_str("    (+ positive: audio ends LATER than video; - negative: audio ends EARLIER)\n");
+    r.push_str("  - Checkpoint A/V offset     = Nearest_Audio_PTS - Nearest_Video_PTS\n");
+    r.push_str(
+        "  - Effective duration diff   = Video_effective_duration - Audio_effective_duration\n\n",
+    );
+    r.push_str("NOTE: Presentation timestamp alignment, frame coverage, and audio sample\n");
+    r.push_str("coverage verify timeline integrity only; they cannot prove semantic lip sync.\n\n");
+
+    append_media_section(&mut r, "SOURCE FILE TIMELINE ANALYSIS", input);
+
+    if let Some(out) = output {
+        r.push('\n');
+        append_media_section(&mut r, "OUTPUT MP4 TIMELINE ANALYSIS", out);
+
+        r.push_str("\n------------------------------------------------------------\n");
+        r.push_str("SOURCE vs OUTPUT COMPARISON\n");
+        r.push_str("------------------------------------------------------------\n");
+        let src_d = input.effective_duration_diff_v_minus_a;
+        let out_d = out.effective_duration_diff_v_minus_a;
+        r.push_str(&format!(
+            "Source (V - A) effective duration diff: {}\n",
+            fmt_opt_s(src_d)
+        ));
+        r.push_str(&format!(
+            "Output (V - A) effective duration diff: {}\n",
+            fmt_opt_s(out_d)
+        ));
+        if let (Some(sd), Some(od)) = (src_d, out_d) {
+            r.push_str(&format!(
+                "Change introduced during conversion:    {:+.6} s\n",
+                od - sd
+            ));
+            if sd.abs() > 0.15 && (sd - od).abs() < 0.15 {
+                r.push_str(
+                    "Assessment: The source recording ALREADY contained this duration difference\n",
+                );
+                r.push_str("            (e.g. audio ending earlier/later than video or initial boundary offset).\n");
+            } else if (od - sd).abs() >= 0.15 {
+                r.push_str(
+                    "Assessment: The conversion pipeline CHANGED the A/V duration difference.\n",
+                );
+                r.push_str("            Inspect ffmpeg_stderr.log and checkpoints above for gaps/resampling.\n");
+            } else {
+                r.push_str("Assessment: Source and output A/V timelines are closely aligned.\n");
+            }
+        }
+    }
+
+    r
+}
+
+fn append_media_section(r: &mut String, title: &str, m: &MediaAnalysis) {
+    r.push_str("------------------------------------------------------------\n");
+    r.push_str(title);
+    r.push_str("\n------------------------------------------------------------\n");
+    r.push_str(&format!("File: {}\n", m.path));
+    r.push_str(&format!(
+        "Container: {} | start_time: {} | duration: {}\n\n",
+        m.format_name,
+        fmt_opt_s(m.container_start_time),
+        fmt_opt_s(m.container_duration)
+    ));
+
+    let v = m.video.as_ref();
+    let a = m.audio.as_ref();
+
+    r.push_str(&format!(
+        "Video presentation start: {}\n",
+        fmt_opt_s(v.and_then(|s| s.effective_start))
+    ));
+    r.push_str(&format!(
+        "Video presentation end:   {}\n\n",
+        fmt_opt_s(v.and_then(|s| s.effective_end))
+    ));
+
+    r.push_str(&format!(
+        "Audio presentation start: {}\n",
+        fmt_opt_s(a.and_then(|s| s.effective_start))
+    ));
+    r.push_str(&format!(
+        "Audio presentation end:   {}\n\n",
+        fmt_opt_s(a.and_then(|s| s.effective_end))
+    ));
+
+    r.push_str(&format!(
+        "Initial A/V offset:            {}\n",
+        fmt_signed_s(m.initial_av_offset)
+    ));
+    r.push_str(&format!(
+        "Final A/V boundary difference: {}\n\n",
+        fmt_signed_s(m.final_av_boundary_diff)
+    ));
+
+    r.push_str(&format!(
+        "Video effective duration: {}\n",
+        fmt_opt_s(v.and_then(|s| s.effective_duration))
+    ));
+    r.push_str(&format!(
+        "Audio effective duration: {}\n\n",
+        fmt_opt_s(a.and_then(|s| s.effective_duration))
+    ));
+
+    r.push_str(&format!(
+        "Missing video timestamps: PTS={}, DTS={}\n",
+        v.map(|s| s.missing_pts_count).unwrap_or(0),
+        v.map(|s| s.missing_dts_count).unwrap_or(0)
+    ));
+    r.push_str(&format!(
+        "Missing audio timestamps: PTS={}, DTS={}\n\n",
+        a.map(|s| s.missing_pts_count).unwrap_or(0),
+        a.map(|s| s.missing_dts_count).unwrap_or(0)
+    ));
+
+    r.push_str(&format!(
+        "Video discontinuities: {} (DTS monotonic: {}, B-frame PTS reorders: {}, corrupt: {}, wraparound: {})\n",
+        v.map(|s| s.discontinuity_count).unwrap_or(0),
+        v.map(|s| s.dts_monotonic).unwrap_or(true),
+        v.map(|s| s.bframe_pts_reorder_count).unwrap_or(0),
+        v.map(|s| s.corrupt_packet_count).unwrap_or(0),
+        v.map(|s| s.wraparound_detected).unwrap_or(false),
+    ));
+    r.push_str(&format!(
+        "Audio discontinuities: {} (DTS monotonic: {}, corrupt: {}, discard pkts: {}, skip_samples: {}, discard_padding: {}, wraparound: {})\n\n",
+        a.map(|s| s.discontinuity_count).unwrap_or(0),
+        a.map(|s| s.dts_monotonic).unwrap_or(true),
+        a.map(|s| s.corrupt_packet_count).unwrap_or(0),
+        a.map(|s| s.discard_packet_count).unwrap_or(0),
+        a.map(|s| s.total_skip_samples).unwrap_or(0),
+        a.map(|s| s.total_discard_padding).unwrap_or(0),
+        a.map(|s| s.wraparound_detected).unwrap_or(false),
+    ));
+
+    r.push_str(&format!(
+        "Estimated missing audio intervals: {} (total ~{:.3} s)\n",
+        a.map(|s| s.estimated_missing_intervals_count).unwrap_or(0),
+        a.map(|s| s.estimated_missing_duration_secs).unwrap_or(0.0),
+    ));
+    r.push_str(&format!(
+        "Estimated missing video intervals: {} (total ~{:.3} s)\n",
+        v.map(|s| s.estimated_missing_intervals_count).unwrap_or(0),
+        v.map(|s| s.estimated_missing_duration_secs).unwrap_or(0.0),
+    ));
+
+    if !m.checkpoints.is_empty() {
+        r.push_str("\nCheckpoints (Presentation Timeline & Coverage):\n");
+        r.push_str(&format!(
+            "{:<16} {:>10} {:>10} {:>10} {:>10} {:>12} {:>12}\n",
+            "Checkpoint", "Target(s)", "V_PTS(s)", "A_PTS(s)", "A-V(s)", "V_Frames", "A_CovDiff(s)"
+        ));
+        for c in &m.checkpoints {
+            r.push_str(&format!(
+                "{:<16} {:>10.3} {:>10} {:>10} {:>10} {:>12} {:>+12.3}\n",
+                c.label,
+                c.target_time,
+                c.video_pts
+                    .map(|x| format!("{x:.3}"))
+                    .unwrap_or_else(|| "—".into()),
+                c.audio_pts
+                    .map(|x| format!("{x:.3}"))
+                    .unwrap_or_else(|| "—".into()),
+                c.av_offset
+                    .map(|x| format!("{x:+.3}"))
+                    .unwrap_or_else(|| "—".into()),
+                format!(
+                    "{}/{}",
+                    c.video_frames_covered,
+                    c.video_expected_frames
+                        .map(|f| format!("{:.0}", f))
+                        .unwrap_or_else(|| "?".into())
+                ),
+                c.audio_coverage_diff
+            ));
+        }
+    }
+}
+
+pub fn format_summary(
+    job: &Job,
+    diag_dir: &Path,
+    input: &MediaAnalysis,
+    output: Option<&MediaAnalysis>,
+    status_line: &str,
+    warning: Option<&str>,
+) -> String {
+    let mut s = String::new();
+    s.push_str("TS Rebuild — Conversion Diagnostic Summary\n");
+    s.push_str("==========================================\n\n");
+    s.push_str(&format!("Status:          {status_line}\n"));
+    s.push_str(&format!("Diagnostic dir:  {}\n", diag_dir.display()));
+    s.push_str(&format!("Input:           {}\n", job.input.display()));
+    s.push_str(&format!("Output:          {}\n", job.output.display()));
+    s.push_str(&format!("Encoder:         {}\n", job.encoder.label()));
+    s.push_str(&format!("Quality (CQ/CRF):{}\n", job.quality));
+    s.push_str(&format!("Target FPS:      {}\n", job.fps));
+    s.push_str(&format!("Playback speed:  {:.2}x\n", job.speed));
+    s.push_str(&format!("Audio sync:      {}\n", job.audio_sync));
+    s.push_str(&format!("Preserve pitch:  {}\n\n", job.preserve_pitch));
+
+    s.push_str(&format!(
+        "Source effective duration: V={}, A={}, diff(V-A)={}\n",
+        fmt_opt_s(input.video.as_ref().and_then(|v| v.effective_duration)),
+        fmt_opt_s(input.audio.as_ref().and_then(|a| a.effective_duration)),
+        fmt_opt_s(input.effective_duration_diff_v_minus_a),
+    ));
+    if let Some(out) = output {
+        s.push_str(&format!(
+            "Output effective duration: V={}, A={}, diff(V-A)={}\n",
+            fmt_opt_s(out.video.as_ref().and_then(|v| v.effective_duration)),
+            fmt_opt_s(out.audio.as_ref().and_then(|a| a.effective_duration)),
+            fmt_opt_s(out.effective_duration_diff_v_minus_a),
+        ));
+        if let Some(d) = out.container_duration {
+            s.push_str(&format!(
+                "Output container duration: {} ({d:.6} s)\n",
+                format_clock(d)
+            ));
+        }
+    }
+    if let Some(w) = warning {
+        s.push_str(&format!("\nValidation warning: {w}\n"));
+    }
+    s.push_str("\nGenerated diagnostic files:\n");
+    for name in [
+        "summary.txt",
+        "ffmpeg_command.txt",
+        "ffmpeg_version.txt",
+        "ffmpeg_stderr.log",
+        "input_metadata.json",
+        "output_metadata.json",
+        "input_packets.csv",
+        "output_packets.csv",
+        "timestamp_analysis.json",
+        "sync_report.txt",
+    ] {
+        s.push_str(&format!("  - {name}\n"));
+    }
+    s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pipeline::{detect_tools, rebuild, Encoder, WorkerEvent};
+    use std::sync::mpsc;
+
+    #[test]
+    fn diagnostic_pipeline_generates_all_ten_files_and_detects_source_discrepancy() {
+        let tools = detect_tools(None, None);
+        let (Some(ffmpeg), Some(ffprobe)) = (tools.ffmpeg, tools.ffprobe) else {
+            return;
+        };
+
+        let tmp = env::temp_dir().join(format!("ts_rebuild_diag_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let src = tmp.join("sample_040_diff.ts");
+        let out = tmp.join("sample_040_diff_rebuild.mp4");
+
+        // Video = 2.40s, Audio = 2.00s (0.40s shorter at end, matching reported V-A=0.40s pattern)
+        let status = hidden_command(&ffmpeg)
+            .args([
+                "-y",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=320x240:rate=30:duration=2.4",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=48000:duration=2.0",
+                "-map",
+                "0:v:0",
+                "-map",
+                "1:a:0",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "128k",
+                "-f",
+                "mpegts",
+            ])
+            .arg(&src)
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let job = Job {
+            input: src,
+            output: out,
+            encoder: Encoder::Cpu,
+            fps: "Auto".into(),
+            quality: 22,
+            speed: 1.0,
+            audio_sync: true,
+            preserve_pitch: true,
+            detailed_diagnostics: true,
+            ffmpeg_path: ffmpeg,
+            ffprobe_path: ffprobe,
+        };
+
+        let (tx, _rx) = mpsc::channel::<WorkerEvent>();
+        let cancel = AtomicBool::new(false);
+        let res = rebuild(&job, &tx, &cancel).expect("rebuild should succeed");
+        let dir = res.diagnostics_dir.expect("diagnostics_dir should be set");
+
+        for expected in [
+            "summary.txt",
+            "ffmpeg_command.txt",
+            "ffmpeg_version.txt",
+            "ffmpeg_stderr.log",
+            "input_metadata.json",
+            "output_metadata.json",
+            "input_packets.csv",
+            "output_packets.csv",
+            "timestamp_analysis.json",
+            "sync_report.txt",
+        ] {
+            let p = dir.join(expected);
+            assert!(p.is_file(), "Missing diagnostic file: {}", p.display());
+            assert!(
+                fs::metadata(&p).unwrap().len() > 0,
+                "Empty diagnostic file: {expected}"
+            );
+        }
+
+        let report = fs::read_to_string(dir.join("sync_report.txt")).unwrap();
+        assert!(report.contains("ALREADY contained this duration difference"));
+        assert!(res
+            .warning
+            .as_deref()
+            .unwrap_or("")
+            .contains("Source already had"));
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}
+
+fn parse_f64(v: &Value) -> Option<f64> {
+    v.as_str()
+        .and_then(|s| s.parse::<f64>().ok())
+        .or_else(|| v.as_f64())
+        .filter(|x| x.is_finite())
+}
+
+fn opt_i64(v: Option<i64>) -> String {
+    v.map(|x| x.to_string()).unwrap_or_default()
+}
+
+fn opt_f64(v: Option<f64>) -> String {
+    v.map(|x| format!("{x:.6}")).unwrap_or_default()
+}
+
+fn fmt_opt_s(v: Option<f64>) -> String {
+    v.map(|x| format!("{x:.6} s"))
+        .unwrap_or_else(|| "N/A".into())
+}
+
+fn fmt_signed_s(v: Option<f64>) -> String {
+    v.map(|x| format!("{x:+.6} s"))
+        .unwrap_or_else(|| "N/A".into())
+}

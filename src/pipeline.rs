@@ -1,14 +1,18 @@
+use crate::diagnostics::{
+    analyze_media, build_timestamp_analysis_json, capture_versions, create_diagnostic_dir,
+    format_command_file, format_summary, format_sync_report, probe_packets, write_packets_csv,
+    MediaAnalysis,
+};
 use serde_json::Value;
 use std::{
     collections::VecDeque,
     env, fs,
-    io::{BufRead, BufReader, Read},
+    io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc::Sender,
-        Arc,
     },
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -48,7 +52,6 @@ pub struct SourceInfo {
     pub fps_raw: String,
     pub fps_hz: f64,
     pub video_codec: String,
-    pub has_audio: bool,
     pub audio_codec: Option<String>,
     pub duration_secs: Option<f64>,
     pub file_size_bytes: Option<u64>,
@@ -104,6 +107,7 @@ pub struct Job {
     pub speed: f64,
     pub audio_sync: bool,
     pub preserve_pitch: bool,
+    pub detailed_diagnostics: bool,
     pub ffmpeg_path: PathBuf,
     pub ffprobe_path: PathBuf,
 }
@@ -119,6 +123,7 @@ pub struct CompletionInfo {
     pub output: PathBuf,
     pub summary: String,
     pub warning: Option<String>,
+    pub diagnostics_dir: Option<PathBuf>,
 }
 
 pub fn binary_name(base: &str) -> String {
@@ -264,8 +269,12 @@ pub fn probe_raw(ffprobe_exe: &Path, path: &Path, cancel: &AtomicBool) -> Result
         });
     }
 
-    serde_json::from_slice(&out)
-        .map_err(|e| format!("Invalid FFprobe JSON: {e}. {}", String::from_utf8_lossy(&err)))
+    serde_json::from_slice(&out).map_err(|e| {
+        format!(
+            "Invalid FFprobe JSON: {e}. {}",
+            String::from_utf8_lossy(&err)
+        )
+    })
 }
 
 pub fn probe_source(ffprobe_exe: &Path, path: &Path) -> Result<SourceInfo, String> {
@@ -294,16 +303,13 @@ pub fn probe_source(ffprobe_exe: &Path, path: &Path) -> Result<SourceInfo, Strin
         .to_owned();
     let fps_hz = parse_fps(&fps_raw).unwrap_or(30.0);
 
-    let video_codec = video["codec_name"]
-        .as_str()
-        .unwrap_or("unknown")
-        .to_owned();
+    let video_codec = video["codec_name"].as_str().unwrap_or("unknown").to_owned();
     let audio_codec = audio
         .and_then(|a| a["codec_name"].as_str())
         .map(str::to_owned);
 
-    let duration_secs = parse_duration(&meta["format"]["duration"])
-        .or_else(|| parse_duration(&video["duration"]));
+    let duration_secs =
+        parse_duration(&meta["format"]["duration"]).or_else(|| parse_duration(&video["duration"]));
 
     let file_size_bytes = fs::metadata(path).ok().map(|m| m.len());
 
@@ -313,14 +319,13 @@ pub fn probe_source(ffprobe_exe: &Path, path: &Path) -> Result<SourceInfo, Strin
         fps_raw,
         fps_hz,
         video_codec,
-        has_audio: audio.is_some(),
         audio_codec,
         duration_secs,
         file_size_bytes,
     })
 }
 
-fn wait_cancel(child: &mut Child, cancel: &AtomicBool) -> Result<ExitStatus, String> {
+pub(crate) fn wait_cancel(child: &mut Child, cancel: &AtomicBool) -> Result<ExitStatus, String> {
     loop {
         if cancel.load(Ordering::Relaxed) {
             let _ = child.kill();
@@ -393,10 +398,20 @@ fn build_atempo_chain(mut speed: f64) -> String {
     parts.join(",")
 }
 
+/// Build the audio filter chain without independently resetting audio PTS away from video.
+///
+/// FFmpeg shifts all input streams jointly by `-format.start_time`. Using `first_pts=0`
+/// anchors audio to that shared `0.000s` origin (padding initial silence if audio starts
+/// later than video), matching video's `fps=<rate>:start_time=0`.
+///
+/// When `audio_sync` is enabled, `min_comp=0.010` avoids micro-resampling on sub-10ms
+/// MPEG-TS PTS jitter while `min_hard_comp=0.100` cleanly silence-pads/trims gaps >= 100ms.
 fn build_audio_filter(speed: f64, audio_sync: bool, preserve_pitch: bool) -> String {
     let mut filters = Vec::new();
     if audio_sync {
-        filters.push("aresample=48000:async=1000:first_pts=0".to_owned());
+        filters.push(
+            "aresample=48000:async=1000:min_comp=0.010:min_hard_comp=0.100:first_pts=0".to_owned(),
+        );
     } else {
         filters.push("aresample=48000:first_pts=0".to_owned());
     }
@@ -416,12 +431,135 @@ fn build_audio_filter(speed: f64, audio_sync: bool, preserve_pitch: bool) -> Str
     filters.join(",")
 }
 
-pub fn rebuild(job: &Job, tx: &Sender<WorkerEvent>, cancel: &AtomicBool) -> Result<CompletionInfo, String> {
+fn build_ffmpeg_args(
+    job: &Job,
+    has_audio: bool,
+    target_fps: &str,
+    target_hz: f64,
+    temp_out: &Path,
+) -> Vec<String> {
+    let loglevel = if job.detailed_diagnostics {
+        "info"
+    } else {
+        "warning"
+    };
+
+    let mut args: Vec<String> = vec![
+        "-hide_banner",
+        "-nostdin",
+        "-n",
+        "-loglevel",
+        loglevel,
+        "-nostats",
+        "-stats_period",
+        "0.5",
+        "-progress",
+        "pipe:1",
+        "-fflags",
+        "+genpts",
+        "-probesize",
+        "100M",
+        "-analyzeduration",
+        "100M",
+        "-i",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    args.push(job.input.display().to_string());
+
+    args.extend(["-map".into(), "0:v:0".into()]);
+    if has_audio {
+        args.extend(["-map".into(), "0:a:0".into()]);
+    }
+
+    let vf = if (job.speed - 1.0).abs() <= 0.00001 {
+        format!("fps={target_fps}:start_time=0")
+    } else {
+        format!("setpts=PTS/{},fps={target_fps}:start_time=0", job.speed)
+    };
+    args.extend(["-vf".into(), vf]);
+
+    if has_audio {
+        let af = build_audio_filter(job.speed, job.audio_sync, job.preserve_pitch);
+        args.extend([
+            "-af".into(),
+            af,
+            "-c:a".into(),
+            "aac".into(),
+            "-b:a".into(),
+            "192k".into(),
+            "-ar".into(),
+            "48000".into(),
+            "-ac".into(),
+            "2".into(),
+        ]);
+    }
+
+    let q = job.quality.to_string();
+    match job.encoder {
+        Encoder::Nvidia => {
+            args.extend([
+                "-c:v".into(),
+                "h264_nvenc".into(),
+                "-preset".into(),
+                "p5".into(),
+                "-rc".into(),
+                "vbr".into(),
+                "-cq".into(),
+                q,
+                "-b:v".into(),
+                "0".into(),
+            ]);
+        }
+        Encoder::Cpu => {
+            args.extend([
+                "-c:v".into(),
+                "libx264".into(),
+                "-preset".into(),
+                "fast".into(),
+                "-crf".into(),
+                q,
+            ]);
+        }
+    }
+
+    // `fps=<rate>:start_time=0` is the single source of truth for CFR timing;
+    // `-fps_mode passthrough` avoids redundant muxer-level CFR frame dropping/duplication.
+    let gop = target_hz.round().max(1.0).to_string();
+    args.extend([
+        "-pix_fmt".into(),
+        "yuv420p".into(),
+        "-profile:v".into(),
+        "high".into(),
+        "-fps_mode".into(),
+        "passthrough".into(),
+        "-g".into(),
+        gop,
+        "-video_track_timescale".into(),
+        "60000".into(),
+        "-movflags".into(),
+        "+faststart".into(),
+        "-f".into(),
+        "mp4".into(),
+        temp_out.display().to_string(),
+    ]);
+
+    args
+}
+
+pub fn rebuild(
+    job: &Job,
+    tx: &Sender<WorkerEvent>,
+    cancel: &AtomicBool,
+) -> Result<CompletionInfo, String> {
     if !job.input.is_file() {
         return Err("Source file not found".into());
     }
     if job.input == job.output {
-        return Err("Output path cannot match the source file (source files are never overwritten).".into());
+        return Err(
+            "Output path cannot match the source file (source files are never overwritten).".into(),
+        );
     }
     if job.output.exists() {
         return Err("Output file already exists. Choose a different filename.".into());
@@ -431,10 +569,24 @@ pub fn rebuild(job: &Job, tx: &Sender<WorkerEvent>, cancel: &AtomicBool) -> Resu
         return Err("Output folder does not exist".into());
     }
 
+    let diag_dir = if job.detailed_diagnostics {
+        let dir = create_diagnostic_dir()?;
+        let _ = tx.send(WorkerEvent::Info(format!(
+            "Detailed Sync Diagnostics enabled → {}",
+            dir.display()
+        )));
+        let versions = capture_versions(&job.ffmpeg_path, &job.ffprobe_path);
+        let _ = fs::write(dir.join("ffmpeg_version.txt"), versions);
+        Some(dir)
+    } else {
+        None
+    };
+
     let _ = tx.send(WorkerEvent::Info(
         "Probing source file with FFprobe…".into(),
     ));
     let meta = probe_raw(&job.ffprobe_path, &job.input, cancel)?;
+
     let streams = meta["streams"]
         .as_array()
         .ok_or("FFprobe returned no streams")?;
@@ -442,10 +594,27 @@ pub fn rebuild(job: &Job, tx: &Sender<WorkerEvent>, cancel: &AtomicBool) -> Resu
         .iter()
         .find(|s| s["codec_type"] == "video")
         .ok_or("No video stream found")?;
-    let has_audio = streams.iter().any(|s| s["codec_type"] == "audio");
+    let audio_stream = streams.iter().find(|s| s["codec_type"] == "audio");
+    let has_audio = audio_stream.is_some();
 
     let src_width = video["width"].as_u64().unwrap_or(0);
     let src_height = video["height"].as_u64().unwrap_or(0);
+    let src_v_dur = parse_duration(&video["duration"]);
+    let src_a_dur = audio_stream.and_then(|a| parse_duration(&a["duration"]));
+
+    let input_analysis: Option<MediaAnalysis> = if let Some(dir) = &diag_dir {
+        if let Ok(pretty) = serde_json::to_string_pretty(&meta) {
+            let _ = fs::write(dir.join("input_metadata.json"), pretty);
+        }
+        let _ = tx.send(WorkerEvent::Info(
+            "Diagnostics: scanning source packets with FFprobe…".into(),
+        ));
+        let (in_pkts, _in_stderr) = probe_packets(&job.ffprobe_path, &job.input, cancel)?;
+        write_packets_csv(&dir.join("input_packets.csv"), &in_pkts)?;
+        Some(analyze_media(&job.input, &meta, &in_pkts))
+    } else {
+        None
+    };
 
     let target_fps = if job.fps == "Auto" {
         ["r_frame_rate", "avg_frame_rate"]
@@ -459,100 +628,33 @@ pub fn rebuild(job: &Job, tx: &Sender<WorkerEvent>, cancel: &AtomicBool) -> Resu
     };
     let target_hz = parse_fps(&target_fps).ok_or("Invalid target FPS")?;
 
-    let src_duration = parse_duration(&meta["format"]["duration"])
-        .or_else(|| parse_duration(&video["duration"]));
+    let src_duration =
+        parse_duration(&meta["format"]["duration"]).or_else(|| parse_duration(&video["duration"]));
     let expected_secs = src_duration.map(|d| d / job.speed);
 
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|e| e.to_string())?
         .as_nanos();
-    let temp = parent.join(format!(".ts-rebuild-{}-{stamp}.part.mp4", std::process::id()));
+    let temp = parent.join(format!(
+        ".ts-rebuild-{}-{stamp}.part.mp4",
+        std::process::id()
+    ));
+
+    let args = build_ffmpeg_args(job, has_audio, &target_fps, target_hz, &temp);
+    if let Some(dir) = &diag_dir {
+        let _ = fs::write(
+            dir.join("ffmpeg_command.txt"),
+            format_command_file(&job.ffmpeg_path, &args),
+        );
+    }
 
     let result = (|| -> Result<CompletionInfo, String> {
         let mut cmd = hidden_command(&job.ffmpeg_path);
-        cmd.args([
-            "-hide_banner",
-            "-nostdin",
-            "-n",
-            "-loglevel",
-            "warning",
-            "-nostats",
-            "-stats_period",
-            "0.5",
-            "-progress",
-            "pipe:1",
-            "-fflags",
-            "+genpts",
-            "-probesize",
-            "100M",
-            "-analyzeduration",
-            "100M",
-            "-i",
-        ])
-        .arg(&job.input);
-
-        cmd.args(["-map", "0:v:0"]);
-        if has_audio {
-            cmd.args(["-map", "0:a:0"]);
-        }
-
-        let vf = if (job.speed - 1.0).abs() <= 0.00001 {
-            format!("fps={target_fps}:start_time=0")
-        } else {
-            format!("setpts=PTS/{},fps={target_fps}:start_time=0", job.speed)
-        };
-        cmd.args(["-vf", &vf]);
-
-        if has_audio {
-            let af = build_audio_filter(job.speed, job.audio_sync, job.preserve_pitch);
-            cmd.args([
-                "-af", &af, "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
-            ]);
-        }
-
-        let q = job.quality.to_string();
-        match job.encoder {
-            Encoder::Nvidia => {
-                cmd.args([
-                    "-c:v",
-                    "h264_nvenc",
-                    "-preset",
-                    "p5",
-                    "-rc",
-                    "vbr",
-                    "-cq",
-                    &q,
-                    "-b:v",
-                    "0",
-                ]);
-            }
-            Encoder::Cpu => {
-                cmd.args(["-c:v", "libx264", "-preset", "fast", "-crf", &q]);
-            }
-        }
-
-        let gop = target_hz.round().max(1.0).to_string();
-        cmd.args([
-            "-pix_fmt",
-            "yuv420p",
-            "-profile:v",
-            "high",
-            "-fps_mode",
-            "cfr",
-            "-g",
-            &gop,
-            "-video_track_timescale",
-            "60000",
-            "-movflags",
-            "+faststart",
-            "-f",
-            "mp4",
-        ])
-        .arg(&temp)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        cmd.args(&args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
 
         if cancel.load(Ordering::Relaxed) {
             return Err("Conversion cancelled".into());
@@ -610,9 +712,8 @@ pub fn rebuild(job: &Job, tx: &Sender<WorkerEvent>, cancel: &AtomicBool) -> Resu
                                     .ok()
                                     .filter(|s| *s > 0.01);
                                 spd.map(|s| remaining / s).or_else(|| {
-                                    (fraction > 0.01).then(|| {
-                                        (elapsed_secs / fraction as f64) - elapsed_secs
-                                    })
+                                    (fraction > 0.01)
+                                        .then(|| (elapsed_secs / fraction as f64) - elapsed_secs)
                                 })
                             });
                             let output_bytes = fs::metadata(&temp_for_size)
@@ -637,14 +738,24 @@ pub fn rebuild(job: &Job, tx: &Sender<WorkerEvent>, cancel: &AtomicBool) -> Resu
         });
 
         let log_tx = tx.clone();
+        let stderr_log_path = diag_dir.as_ref().map(|d| d.join("ffmpeg_stderr.log"));
         let log_thread = thread::spawn(move || {
             let mut tail = VecDeque::new();
+            let mut file_writer = stderr_log_path
+                .and_then(|p| fs::File::create(p).ok())
+                .map(std::io::BufWriter::new);
             for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                if let Some(w) = &mut file_writer {
+                    let _ = writeln!(w, "{line}");
+                }
                 if tail.len() >= 15 {
                     tail.pop_front();
                 }
                 tail.push_back(line.clone());
                 let _ = log_tx.send(WorkerEvent::Info(line));
+            }
+            if let Some(w) = &mut file_writer {
+                let _ = w.flush();
             }
             tail.into_iter().collect::<Vec<_>>().join("\n")
         });
@@ -654,6 +765,16 @@ pub fn rebuild(job: &Job, tx: &Sender<WorkerEvent>, cancel: &AtomicBool) -> Resu
         let stderr_tail = log_thread.join().unwrap_or_default();
 
         if !status?.success() {
+            if let (Some(dir), Some(in_a)) = (&diag_dir, &input_analysis) {
+                write_diagnostics_reports(
+                    job,
+                    dir,
+                    in_a,
+                    None,
+                    "Failed (FFmpeg exited with non-zero status)",
+                    None,
+                );
+            }
             return Err(format!(
                 "FFmpeg failed. If NVENC is unsupported for this stream/driver, switch to CPU libx264.\n{stderr_tail}"
             ));
@@ -670,15 +791,19 @@ pub fn rebuild(job: &Job, tx: &Sender<WorkerEvent>, cancel: &AtomicBool) -> Resu
             status_text: "Validating MP4…".into(),
         }));
 
+        let out_meta = probe_raw(&job.ffprobe_path, &temp, cancel)?;
+        let src_dur_diff = match (src_v_dur, src_a_dur) {
+            (Some(vd), Some(ad)) => Some((vd - ad) / job.speed),
+            _ => None,
+        };
         let validation = validate_output(
-            &job.ffprobe_path,
-            &temp,
+            &out_meta,
             src_width,
             src_height,
             target_hz,
             has_audio,
             expected_secs,
-            cancel,
+            src_dur_diff,
         )?;
 
         if cancel.load(Ordering::Relaxed) {
@@ -689,6 +814,26 @@ pub fn rebuild(job: &Job, tx: &Sender<WorkerEvent>, cancel: &AtomicBool) -> Resu
         }
 
         fs::rename(&temp, &job.output).map_err(|e| format!("Cannot finalize MP4: {e}"))?;
+
+        if let (Some(dir), Some(in_a)) = (&diag_dir, &input_analysis) {
+            let _ = tx.send(WorkerEvent::Info(
+                "Diagnostics: scanning output packets and writing sync reports…".into(),
+            ));
+            if let Ok(pretty) = serde_json::to_string_pretty(&out_meta) {
+                let _ = fs::write(dir.join("output_metadata.json"), pretty);
+            }
+            let (out_pkts, _out_stderr) = probe_packets(&job.ffprobe_path, &job.output, cancel)?;
+            write_packets_csv(&dir.join("output_packets.csv"), &out_pkts)?;
+            let out_a = analyze_media(&job.output, &out_meta, &out_pkts);
+            write_diagnostics_reports(
+                job,
+                dir,
+                in_a,
+                Some(&out_a),
+                "Completed",
+                validation.warning.as_deref(),
+            );
+        }
 
         let final_size = fs::metadata(&job.output)
             .map(|m| format_bytes(m.len()))
@@ -703,6 +848,7 @@ pub fn rebuild(job: &Job, tx: &Sender<WorkerEvent>, cancel: &AtomicBool) -> Resu
                 format_clock(start_time.elapsed().as_secs_f64())
             ),
             warning: validation.warning,
+            diagnostics_dir: diag_dir.clone(),
         })
     })();
 
@@ -712,26 +858,43 @@ pub fn rebuild(job: &Job, tx: &Sender<WorkerEvent>, cancel: &AtomicBool) -> Resu
     result
 }
 
+fn write_diagnostics_reports(
+    job: &Job,
+    dir: &Path,
+    input: &MediaAnalysis,
+    output: Option<&MediaAnalysis>,
+    status_line: &str,
+    warning: Option<&str>,
+) {
+    let ts_json = build_timestamp_analysis_json(input, output);
+    if let Ok(pretty) = serde_json::to_string_pretty(&ts_json) {
+        let _ = fs::write(dir.join("timestamp_analysis.json"), pretty);
+    }
+    let sync_report = format_sync_report(input, output);
+    let _ = fs::write(dir.join("sync_report.txt"), sync_report);
+    let summary = format_summary(job, dir, input, output, status_line, warning);
+    let _ = fs::write(dir.join("summary.txt"), summary);
+}
+
 struct ValidationReport {
     summary: String,
     warning: Option<String>,
 }
 
-#[allow(clippy::too_many_arguments)]
 fn validate_output(
-    ffprobe_exe: &Path,
-    temp_path: &Path,
+    out: &Value,
     expected_width: u64,
     expected_height: u64,
     expected_hz: f64,
     expect_audio: bool,
     expected_duration: Option<f64>,
-    cancel: &AtomicBool,
+    source_v_minus_a: Option<f64>,
 ) -> Result<ValidationReport, String> {
-    let out = probe_raw(ffprobe_exe, temp_path, cancel)?;
     let fmt_name = out["format"]["format_name"].as_str().unwrap_or("");
     if !fmt_name.contains("mp4") {
-        return Err(format!("Output validation failed: unexpected container '{fmt_name}'"));
+        return Err(format!(
+            "Output validation failed: unexpected container '{fmt_name}'"
+        ));
     }
 
     let streams = out["streams"]
@@ -745,7 +908,10 @@ fn validate_output(
 
     let out_w = v_stream["width"].as_u64().unwrap_or(0);
     let out_h = v_stream["height"].as_u64().unwrap_or(0);
-    if expected_width > 0 && expected_height > 0 && (out_w != expected_width || out_h != expected_height) {
+    if expected_width > 0
+        && expected_height > 0
+        && (out_w != expected_width || out_h != expected_height)
+    {
         return Err(format!(
             "Output validation failed: resolution mismatch ({out_w}×{out_h}, expected {expected_width}×{expected_height})"
         ));
@@ -764,7 +930,7 @@ fn validate_output(
     if let Some(fps) = out_fps {
         if (fps - expected_hz).abs() > 0.5 {
             warnings.push(format!(
-                "Output FPS ({fps:.3}) differs from target ({expected_hz:.3})"
+                "Output FPS ({fps:.3}) differs from target ({expected_hz:.3})."
             ));
         }
     }
@@ -772,7 +938,7 @@ fn validate_output(
     if let Some(exp) = expected_duration {
         if (total_dur - exp).abs() > (exp * 0.05).max(2.0) {
             warnings.push(format!(
-                "Output duration ({}) differs from expected ({})",
+                "Output duration ({}) differs from expected ({}).",
                 format_clock(total_dur),
                 format_clock(exp)
             ));
@@ -789,10 +955,22 @@ fn validate_output(
             parse_duration(&v_stream["duration"]),
             parse_duration(&a_stream["duration"]),
         ) {
-            let diff = (vd - ad).abs();
+            let signed_diff = vd - ad;
+            let diff = signed_diff.abs();
             if diff > 0.25 {
+                let origin_note = match source_v_minus_a {
+                    Some(sd) if (sd - signed_diff).abs() < 0.15 => format!(
+                        " Source already had a {:.2}s stream duration difference.",
+                        sd.abs()
+                    ),
+                    Some(sd) => format!(
+                        " Source stream duration difference was {:.2}s (changed during conversion).",
+                        sd.abs()
+                    ),
+                    None => String::new(),
+                };
                 warnings.push(format!(
-                    "Audio/video stream duration discrepancy of {diff:.2}s detected (V: {vd:.2}s, A: {ad:.2}s). Verify sync in your editor."
+                    "Audio/video stream duration discrepancy of {diff:.2}s detected (V: {vd:.2}s, A: {ad:.2}s).{origin_note} Verify sync in your editor."
                 ));
             }
         }

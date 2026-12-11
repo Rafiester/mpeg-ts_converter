@@ -1,5 +1,6 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod diagnostics;
 mod pipeline;
 
 use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke, Vec2};
@@ -79,11 +80,11 @@ fn apply_theme(ctx: &egui::Context) {
     visuals.window_fill = BG_CARD;
     visuals.override_text_color = Some(TEXT_PRIMARY);
     visuals.selection.bg_fill = ACCENT_RED;
-    visuals.selection.stroke = Stroke::new(1.0, ACCENT_RED);
+    visuals.selection.stroke = Stroke::new(1.0_f32, ACCENT_RED);
     visuals.widgets.inactive.bg_fill = Color32::from_rgb(250, 251, 252);
-    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, BORDER_SUBTLE);
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, BORDER_SUBTLE);
     visuals.widgets.inactive.corner_radius = CornerRadius::same(4);
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, Color32::from_rgb(179, 186, 197));
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(179, 186, 197));
     visuals.widgets.hovered.corner_radius = CornerRadius::same(4);
     visuals.widgets.active.corner_radius = CornerRadius::same(4);
     ctx.set_visuals(visuals);
@@ -108,6 +109,7 @@ struct App {
     speed: f64,
     audio_sync: bool,
     preserve_pitch: bool,
+    detailed_diagnostics: bool,
 
     manual_ffmpeg: Option<PathBuf>,
     manual_ffprobe: Option<PathBuf>,
@@ -127,14 +129,15 @@ struct App {
 impl App {
     fn new() -> Self {
         let tools = detect_tools(None, None);
-        let encoder_support = tools
-            .ffmpeg
-            .as_deref()
-            .map(detect_encoders)
-            .unwrap_or(EncoderSupport {
-                nvenc: false,
-                libx264: false,
-            });
+        let encoder_support =
+            tools
+                .ffmpeg
+                .as_deref()
+                .map(detect_encoders)
+                .unwrap_or(EncoderSupport {
+                    nvenc: false,
+                    libx264: false,
+                });
         let encoder = if encoder_support.nvenc {
             Encoder::Nvidia
         } else {
@@ -155,6 +158,7 @@ impl App {
             speed: 1.0,
             audio_sync: true,
             preserve_pitch: true,
+            detailed_diagnostics: false,
             manual_ffmpeg: None,
             manual_ffprobe: None,
             tools,
@@ -174,16 +178,19 @@ impl App {
             self.manual_ffmpeg.as_deref(),
             self.manual_ffprobe.as_deref(),
         );
-        self.encoder_support = self
-            .tools
-            .ffmpeg
-            .as_deref()
-            .map(detect_encoders)
-            .unwrap_or(EncoderSupport {
-                nvenc: false,
-                libx264: false,
-            });
-        if self.encoder == Encoder::Nvidia && !self.encoder_support.nvenc && self.encoder_support.libx264 {
+        self.encoder_support =
+            self.tools
+                .ffmpeg
+                .as_deref()
+                .map(detect_encoders)
+                .unwrap_or(EncoderSupport {
+                    nvenc: false,
+                    libx264: false,
+                });
+        if self.encoder == Encoder::Nvidia
+            && !self.encoder_support.nvenc
+            && self.encoder_support.libx264
+        {
             self.encoder = Encoder::Cpu;
         } else if self.encoder == Encoder::Cpu && self.encoder_support.nvenc {
             self.encoder = Encoder::Nvidia;
@@ -237,6 +244,7 @@ impl App {
             speed: self.speed,
             audio_sync: self.audio_sync,
             preserve_pitch: self.preserve_pitch,
+            detailed_diagnostics: self.detailed_diagnostics,
             ffmpeg_path: ffmpeg,
             ffprobe_path: ffprobe,
         };
@@ -247,7 +255,10 @@ impl App {
         self.progress = Some(ProgressUpdate {
             fraction: 0.0,
             processed_secs: 0.0,
-            expected_secs: self.source_info.as_ref().and_then(|s| s.duration_secs.map(|d| d / self.speed)),
+            expected_secs: self
+                .source_info
+                .as_ref()
+                .and_then(|s| s.duration_secs.map(|d| d / self.speed)),
             speed_text: "—".into(),
             elapsed_secs: 0.0,
             eta_secs: None,
@@ -568,6 +579,20 @@ impl eframe::App for App {
                                     ui.checkbox(&mut self.preserve_pitch, "Preserve pitch");
                                 });
                                 ui.end_row();
+
+                                ui.label("Diagnostics");
+                                ui.horizontal(|ui| {
+                                    ui.checkbox(
+                                        &mut self.detailed_diagnostics,
+                                        "Detailed Sync Diagnostics",
+                                    );
+                                    ui.label(
+                                        RichText::new("Writes packet/timeline reports to logs/")
+                                            .size(11.5)
+                                            .color(TEXT_MUTED),
+                                    );
+                                });
+                                ui.end_row();
                             });
 
                         ui.label(
@@ -672,6 +697,18 @@ impl eframe::App for App {
                         if let Some(warn) = &done.warning {
                             banner(ui, BG_WARN, TEXT_WARN, warn);
                         }
+                        if let Some(diag_dir) = &done.diagnostics_dir {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(format!("Diagnostics saved: {}", diag_dir.display()))
+                                        .size(11.5)
+                                        .color(TEXT_MUTED),
+                                );
+                                if ui.small_button("Open logs").clicked() {
+                                    open_folder(diag_dir);
+                                }
+                            });
+                        }
                     }
 
                     if let Some(err) = &self.error_message {
@@ -747,15 +784,11 @@ impl eframe::App for App {
                 egui::Order::Foreground,
                 egui::Id::new("drop_overlay"),
             ));
-            painter.rect_filled(
-                rect,
-                0.0,
-                Color32::from_rgba_unmultiplied(220, 38, 38, 24),
-            );
+            painter.rect_filled(rect, 0.0, Color32::from_rgba_unmultiplied(220, 38, 38, 24));
             painter.rect_stroke(
                 rect.shrink(8.0),
                 4.0,
-                Stroke::new(2.0, ACCENT_RED),
+                Stroke::new(2.0_f32, ACCENT_RED),
                 egui::StrokeKind::Inside,
             );
         }
@@ -765,7 +798,7 @@ impl eframe::App for App {
 fn card_frame(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
     egui::Frame::new()
         .fill(BG_CARD)
-        .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
         .corner_radius(CornerRadius::same(4))
         .inner_margin(Margin::same(12))
         .show(ui, add_contents);
@@ -786,7 +819,27 @@ fn is_supported_input(path: &Path) -> bool {
         && path
             .extension()
             .and_then(|e| e.to_str())
-            .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "ts" | "mts" | "m2ts" | "mp4"))
+            .is_some_and(|ext| {
+                matches!(
+                    ext.to_ascii_lowercase().as_str(),
+                    "ts" | "mts" | "m2ts" | "mp4"
+                )
+            })
+}
+
+fn open_folder(dir: &Path) {
+    #[cfg(windows)]
+    {
+        if dir.is_dir() {
+            let _ = Command::new("explorer").arg(dir).spawn();
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if dir.is_dir() {
+            let _ = Command::new("xdg-open").arg(dir).spawn();
+        }
+    }
 }
 
 fn open_output_folder(output: &Path) {
