@@ -1,4 +1,4 @@
-use crate::pipeline::{
+use crate::media::pipeline::{
     format_clock, hidden_command, parse_fps, wait_cancel, Job, VerificationResults,
 };
 use serde_json::{json, Value};
@@ -158,21 +158,50 @@ pub struct MediaAnalysis {
     pub checkpoints: Vec<CheckpointRow>,
 }
 
-pub fn create_diagnostic_dir() -> Result<PathBuf, String> {
-    let base = env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(Path::to_path_buf))
-        .or_else(|| env::current_dir().ok())
-        .ok_or("Could not determine logs directory")?;
+fn try_init_writable_dir(dir: &Path) -> bool {
+    if fs::create_dir_all(dir).is_err() {
+        return false;
+    }
+    let probe = dir.join(".write_probe");
+    match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+    {
+        Ok(_) => {
+            let _ = fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
 
+pub fn create_diagnostic_dir() -> Result<PathBuf, String> {
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let stamp = format_utc_timestamp(secs);
-    let dir = base.join("logs").join(format!("conversion_{stamp}"));
-    fs::create_dir_all(&dir).map_err(|e| format!("Cannot create diagnostic folder: {e}"))?;
-    Ok(dir)
+    let folder_name = format!("conversion_{stamp}");
+
+    let mut bases: Vec<PathBuf> = Vec::new();
+    if let Ok(exe) = env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            bases.push(dir.to_path_buf());
+        }
+    }
+    if let Some(local_app) = env::var_os("LOCALAPPDATA").or_else(|| env::var_os("APPDATA")) {
+        bases.push(PathBuf::from(local_app).join("TS Rebuild"));
+    }
+
+    for base in bases {
+        let dir = base.join("logs").join(&folder_name);
+        if try_init_writable_dir(&dir) {
+            return Ok(dir);
+        }
+    }
+
+    Err("Cannot create a writable diagnostic logs folder".into())
 }
 
 fn format_utc_timestamp(epoch_secs: u64) -> String {
@@ -2124,7 +2153,7 @@ pub fn export_diagnostics_zip(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pipeline::{detect_tools, rebuild, Encoder, WorkerEvent};
+    use crate::media::pipeline::{detect_tools, rebuild, Encoder, WorkerEvent};
     use std::sync::mpsc;
 
     #[test]

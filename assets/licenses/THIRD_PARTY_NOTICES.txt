@@ -1,0 +1,36 @@
+TS Rebuild - Third-Party Software & Asset Notices
+=====================================================
+
+1. FFmpeg & FFprobe
+-------------------
+Bundled binaries (in bin/ffmpeg.exe and bin/ffprobe.exe):
+  Build:         FFmpeg 9.1-full_build-www.gyan.dev (static x86_64 Windows build)
+  License:       GNU General Public License v3.0 or later (GPL-3.0-or-later)
+                 Configured with: --enable-gpl --enable-version3 --enable-static
+  Full license:  See GPL-3.0.txt in this directory.
+
+Upstream Source & Corresponding Build Materials:
+  - FFmpeg upstream source code: https://ffmpeg.org/download.html
+  - FFmpeg source repository:    https://git.ffmpeg.org/ffmpeg.git
+  - Windows build provenance:    https://www.gyan.dev/ffmpeg/builds/
+
+Per GNU GPL v3 Section 6, the corresponding source code for the bundled
+FFmpeg/FFprobe binaries is available from the upstream FFmpeg and gyan.dev
+build distribution repositories linked above.
+
+2. Poppins Font Family
+----------------------
+Embedded font weights:
+  - Poppins-Light.ttf (300)
+  - Poppins-Regular.ttf (400)
+  - Poppins-Medium.ttf (500)
+License:       SIL Open Font License 1.1
+Full license:  See OFL.txt in this directory.
+Source:        https://github.com/google/fonts/tree/main/ofl/poppins
+
+3. Rust Crate Dependencies
+--------------------------
+Built into ts-rebuild.exe (see Cargo.toml / Cargo.lock):
+  - eframe / egui (MIT OR Apache-2.0)
+  - rfd (MIT OR Apache-2.0)
+  - serde_json (MIT OR Apache-2.0)

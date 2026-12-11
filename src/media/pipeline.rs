@@ -1,4 +1,4 @@
-use crate::diagnostics::{
+use crate::media::diagnostics::{
     analyze_media, build_timestamp_analysis_json, capture_versions, create_diagnostic_dir,
     format_command_file, format_summary, format_sync_report, probe_decoded_audio_samples,
     probe_packets, scan_mp4_sample_tables, write_packets_csv, MediaAnalysis,
@@ -187,10 +187,10 @@ pub fn binary_name(base: &str) -> String {
 }
 
 /// Detect an executable from:
-/// 1. Manual override (if provided and is_file)
-/// 2. Application executable directory
-/// 3. Local `bin` directory (next to exe or in cwd)
-/// 4. System PATH
+/// 1. Explicitly configured executable path (manual override)
+/// 2. Application directory `bin/` (`<exe_dir>/bin/`)
+/// 3. Application directory (`<exe_dir>/`, compatibility with flat portable layout)
+/// 4. System `PATH`
 pub fn resolve_binary(base: &str, manual: Option<&Path>) -> Option<PathBuf> {
     if let Some(p) = manual {
         if p.is_file() {
@@ -201,18 +201,11 @@ pub fn resolve_binary(base: &str, manual: Option<&Path>) -> Option<PathBuf> {
     let file = binary_name(base);
     if let Ok(exe) = env::current_exe() {
         if let Some(dir) = exe.parent() {
-            for candidate in [dir.join(&file), dir.join("bin").join(&file)] {
+            for candidate in [dir.join("bin").join(&file), dir.join(&file)] {
                 if candidate.is_file() {
                     return Some(candidate);
                 }
             }
-        }
-    }
-
-    if let Ok(cwd) = env::current_dir() {
-        let local_bin = cwd.join("bin").join(&file);
-        if local_bin.is_file() {
-            return Some(local_bin);
         }
     }
 

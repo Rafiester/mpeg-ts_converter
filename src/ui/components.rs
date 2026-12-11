@@ -1,4 +1,4 @@
-use crate::theme::*;
+use crate::ui::theme::*;
 use eframe::egui::{
     self, Align, Color32, CornerRadius, FontId, Layout, Margin, Pos2, Rect, Response, RichText,
     Sense, Stroke, StrokeKind, TextFormat, TextStyle, Ui, Vec2,

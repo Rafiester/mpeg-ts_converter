@@ -1,4 +1,34 @@
+# Rust & build outputs
 /target/
 /dist/
-/logs/
+/releases/
+
+# Runtime logs & temp media
+logs/
+*.log
+*.tmp
+*.bak
 *.part.mp4
+.write_probe
+
+# Local external media binaries
+ffmpeg.exe
+ffprobe.exe
+*.dll
+
+# Generated release archives & checksums
+*.zip
+*.sha256
+
+# Test recordings & media fixtures
+*.ts
+*.mts
+*.m2ts
+*.mp4
+*.mkv
+
+# User/IDE-specific settings
+.vscode/
+*.user
+*.suo
+settings.json

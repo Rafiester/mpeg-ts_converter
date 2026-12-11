@@ -4,8 +4,15 @@ use eframe::egui::{
 };
 use std::sync::Arc;
 
-// ── Color Tokens (Atlassian / Linear Compact SaaS Palette) ───────────────────
-pub const BG_APP: Color32 = Color32::from_rgb(0xF1, 0xF3, 0xF6); // #F1F3F6
+// ── Color Tokens & Frame Shift Brand Preparation ──────────────────────────────
+#[allow(dead_code)]
+pub const BRAND_SOFT_BLUE: Color32 = Color32::from_rgb(0x85, 0xB8, 0xFF); // #85B8FF
+#[allow(dead_code)]
+pub const BRAND_DEEP_NAVY: Color32 = Color32::from_rgb(0x17, 0x2B, 0x4D); // #172B4D
+#[allow(dead_code)]
+pub const BRAND_ICE_WHITE: Color32 = Color32::from_rgb(0xF1, 0xF3, 0xF6); // #F1F3F6
+
+pub const BG_APP: Color32 = BRAND_ICE_WHITE; // #F1F3F6
 pub const BG_SURFACE: Color32 = Color32::from_rgb(0xFF, 0xFF, 0xFF); // #FFFFFF
 pub const BG_SURFACE_ALT: Color32 = Color32::from_rgb(0xF7, 0xF8, 0xFA); // #F7F8FA
 
@@ -113,9 +120,9 @@ pub const BADGE_HEIGHT: f32 = 24.0;
 pub const VALIDATION_ROW_HEIGHT: f32 = 35.0;
 pub const FORM_ROW_GAP: f32 = 10.0;
 
-const POPPINS_LIGHT_BYTES: &[u8] = include_bytes!("../assets/fonts/Poppins-Light.ttf");
-const POPPINS_REGULAR_BYTES: &[u8] = include_bytes!("../assets/fonts/Poppins-Regular.ttf");
-const POPPINS_MEDIUM_BYTES: &[u8] = include_bytes!("../assets/fonts/Poppins-Medium.ttf");
+const POPPINS_LIGHT_BYTES: &[u8] = include_bytes!("../../assets/fonts/Poppins-Light.ttf");
+const POPPINS_REGULAR_BYTES: &[u8] = include_bytes!("../../assets/fonts/Poppins-Regular.ttf");
+const POPPINS_MEDIUM_BYTES: &[u8] = include_bytes!("../../assets/fonts/Poppins-Medium.ttf");
 
 pub fn configure_fonts(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
