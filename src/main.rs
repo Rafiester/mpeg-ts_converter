@@ -714,7 +714,7 @@ impl App {
                     app_icon_badge(ui);
                     ui.label(
                         RichText::new("TS Rebuild")
-                            .font(font_semibold(FONT_APP_TITLE))
+                            .font(font_medium(FONT_APP_TITLE))
                             .color(TEXT_PRIMARY),
                     );
                     ui.label(RichText::new("|").size(14.0).color(BORDER));
@@ -779,7 +779,7 @@ impl App {
                                     let pct = format!("{:.0}%", frac * 100.0);
                                     ui.label(
                                         RichText::new(pct)
-                                            .font(font_semibold(FONT_METRIC))
+                                            .font(font_regular(FONT_METRIC))
                                             .color(TEXT_PRIMARY),
                                     );
                                     if let Some(p) = &self.progress {
@@ -905,7 +905,7 @@ impl App {
                                         ui.spacing_mut().item_spacing.y = 2.0;
                                         ui.label(
                                             RichText::new("Drop a recording here")
-                                                .font(font_semibold(FONT_BODY))
+                                                .font(font_medium(FONT_BODY))
                                                 .color(TEXT_PRIMARY),
                                         );
                                         ui.label(
@@ -1131,7 +1131,7 @@ impl App {
                         let edit_resp = ui.add_sized(
                             Vec2::new(num_w, 28.0),
                             egui::TextEdit::singleline(&mut self.quality_input)
-                                .font(font_semibold(FONT_METRIC))
+                                .font(font_regular(FONT_METRIC))
                                 .horizontal_align(Align::Center),
                         );
                         if edit_resp.changed() {
@@ -1588,7 +1588,7 @@ impl App {
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new(label)
-                    .font(font_semibold(FONT_LABEL))
+                    .font(font_medium(FONT_LABEL))
                     .color(TEXT_PRIMARY),
             );
             if path_opt.is_some() {
@@ -1648,7 +1648,7 @@ impl App {
                     ui.vertical_centered(|ui| {
                         ui.label(
                             RichText::new("No conversion logs yet")
-                                .font(font_semibold(FONT_LABEL))
+                                .font(font_medium(FONT_LABEL))
                                 .color(TEXT_SECONDARY),
                         );
                         ui.label(

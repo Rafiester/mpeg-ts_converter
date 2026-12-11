@@ -2,7 +2,7 @@ use eframe::egui::{
     self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Margin, Shadow,
     Stroke, TextStyle, Vec2,
 };
-use std::{env, fs, path::PathBuf, sync::Arc};
+use std::sync::Arc;
 
 // ── Color Tokens (Atlassian / Linear Compact SaaS Palette) ───────────────────
 pub const BG_APP: Color32 = Color32::from_rgb(0xF1, 0xF3, 0xF6); // #F1F3F6
@@ -66,25 +66,41 @@ pub const SHADOW_FOOTER: Shadow = Shadow {
 };
 
 // ── Typography Scale ─────────────────────────────────────────────────────────
-pub const FONT_APP_TITLE: f32 = 21.0;
-pub const FONT_SECTION_TITLE: f32 = 14.5;
-pub const FONT_BODY: f32 = 13.0;
-pub const FONT_LABEL: f32 = 12.5;
-pub const FONT_HELPER: f32 = 11.5;
-pub const FONT_METRIC: f32 = 13.0;
+pub const FONT_APP_TITLE: f32 = 22.0;
+pub const FONT_SECTION_TITLE: f32 = 14.0;
+pub const FONT_BODY: f32 = 12.0;
+pub const FONT_LABEL: f32 = 12.0;
+pub const FONT_HELPER: f32 = 11.0;
+pub const FONT_METRIC: f32 = 12.0;
 pub const FONT_BADGE: f32 = 11.0;
-pub const FONT_LOG: f32 = 11.5;
+pub const FONT_LOG: f32 = 11.0;
 
-pub fn semibold_family() -> FontFamily {
-    FontFamily::Name(Arc::from("semibold"))
+pub fn regular_family() -> FontFamily {
+    FontFamily::Name(Arc::from("poppins_regular"))
 }
 
-pub fn font_semibold(size: f32) -> FontId {
-    FontId::new(size, semibold_family())
+pub fn medium_family() -> FontFamily {
+    FontFamily::Name(Arc::from("poppins_medium"))
+}
+
+pub fn semibold_family() -> FontFamily {
+    medium_family()
+}
+
+pub fn font_light(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Proportional)
 }
 
 pub fn font_regular(size: f32) -> FontId {
-    FontId::new(size, FontFamily::Proportional)
+    FontId::new(size, regular_family())
+}
+
+pub fn font_medium(size: f32) -> FontId {
+    FontId::new(size, medium_family())
+}
+
+pub fn font_semibold(size: f32) -> FontId {
+    font_medium(size)
 }
 
 // ── Compact Spacing & Geometry Scale ─────────────────────────────────────────
@@ -98,9 +114,13 @@ pub const SPACE_WINDOW: i8 = 12;
 
 pub const CARD_RADIUS: u8 = 8;
 pub const CONTROL_RADIUS: u8 = 5;
-pub const CONTROL_HEIGHT: f32 = 31.0;
-pub const SMALL_CONTROL_HEIGHT: f32 = 26.0;
+pub const CONTROL_HEIGHT: f32 = 32.0;
+pub const SMALL_CONTROL_HEIGHT: f32 = 27.0;
 pub const FORM_ROW_GAP: f32 = 8.0;
+
+const POPPINS_LIGHT_BYTES: &[u8] = include_bytes!("../assets/fonts/Poppins-Light.ttf");
+const POPPINS_REGULAR_BYTES: &[u8] = include_bytes!("../assets/fonts/Poppins-Regular.ttf");
+const POPPINS_MEDIUM_BYTES: &[u8] = include_bytes!("../assets/fonts/Poppins-Medium.ttf");
 
 pub fn configure_fonts(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
@@ -111,81 +131,32 @@ pub fn configure_fonts(ctx: &egui::Context) {
         .cloned()
         .unwrap_or_default();
 
-    if let Some(ui_bytes) = load_first_available_font(&[
-        "Inter-Regular.ttf",
-        "InterVariable.ttf",
-        "Inter.ttf",
-        "segoeui.ttf",
-    ]) {
-        fonts.font_data.insert(
-            "ui_regular".to_owned(),
-            FontData::from_owned(ui_bytes).into(),
-        );
-        if let Some(fam) = fonts.families.get_mut(&FontFamily::Proportional) {
-            fam.insert(0, "ui_regular".to_owned());
-        }
+    fonts.font_data.insert(
+        "poppins_light".to_owned(),
+        FontData::from_static(POPPINS_LIGHT_BYTES).into(),
+    );
+    fonts.font_data.insert(
+        "poppins_regular".to_owned(),
+        FontData::from_static(POPPINS_REGULAR_BYTES).into(),
+    );
+    fonts.font_data.insert(
+        "poppins_medium".to_owned(),
+        FontData::from_static(POPPINS_MEDIUM_BYTES).into(),
+    );
+
+    if let Some(fam) = fonts.families.get_mut(&FontFamily::Proportional) {
+        fam.insert(0, "poppins_light".to_owned());
     }
 
-    let mut semi_list = default_prop;
-    if let Some(semi_bytes) = load_first_available_font(&[
-        "Inter-SemiBold.ttf",
-        "Inter-Medium.ttf",
-        "seguisb.ttf",
-        "segoeuib.ttf",
-    ]) {
-        fonts.font_data.insert(
-            "ui_semibold".to_owned(),
-            FontData::from_owned(semi_bytes).into(),
-        );
-        semi_list.insert(0, "ui_semibold".to_owned());
-    } else if fonts.font_data.contains_key("ui_regular") {
-        semi_list.insert(0, "ui_regular".to_owned());
-    }
-    fonts.families.insert(semibold_family(), semi_list);
+    let mut reg_list = default_prop.clone();
+    reg_list.insert(0, "poppins_regular".to_owned());
+    fonts.families.insert(regular_family(), reg_list);
 
-    if let Some(mono_bytes) =
-        load_first_available_font(&["JetBrainsMono-Regular.ttf", "consola.ttf"])
-    {
-        fonts.font_data.insert(
-            "ui_mono".to_owned(),
-            FontData::from_owned(mono_bytes).into(),
-        );
-        if let Some(fam) = fonts.families.get_mut(&FontFamily::Monospace) {
-            fam.insert(0, "ui_mono".to_owned());
-        }
-    }
+    let mut med_list = default_prop;
+    med_list.insert(0, "poppins_medium".to_owned());
+    fonts.families.insert(medium_family(), med_list);
 
     ctx.set_fonts(fonts);
-}
-
-fn load_first_available_font(names: &[&str]) -> Option<Vec<u8>> {
-    let mut dirs = Vec::new();
-    if let Ok(exe) = env::current_exe() {
-        if let Some(p) = exe.parent() {
-            dirs.push(p.join("fonts"));
-        }
-    }
-    if let Ok(local) = env::var("LOCALAPPDATA") {
-        dirs.push(
-            PathBuf::from(local)
-                .join("Microsoft")
-                .join("Windows")
-                .join("Fonts"),
-        );
-    }
-    dirs.push(PathBuf::from(r"C:\Windows\Fonts"));
-
-    for name in names {
-        for dir in &dirs {
-            let candidate = dir.join(name);
-            if candidate.is_file() {
-                if let Ok(bytes) = fs::read(&candidate) {
-                    return Some(bytes);
-                }
-            }
-        }
-    }
-    None
 }
 
 pub fn apply_theme(ctx: &egui::Context) {
@@ -193,10 +164,10 @@ pub fn apply_theme(ctx: &egui::Context) {
 
     let mut style = (*ctx.style()).clone();
     style.text_styles = [
-        (TextStyle::Heading, font_semibold(FONT_SECTION_TITLE)),
-        (TextStyle::Body, font_regular(FONT_BODY)),
+        (TextStyle::Heading, font_medium(FONT_SECTION_TITLE)),
+        (TextStyle::Body, font_light(FONT_BODY)),
         (TextStyle::Button, font_regular(FONT_BODY)),
-        (TextStyle::Small, font_regular(FONT_HELPER)),
+        (TextStyle::Small, font_light(FONT_HELPER)),
         (
             TextStyle::Monospace,
             FontId::new(FONT_LOG, FontFamily::Monospace),

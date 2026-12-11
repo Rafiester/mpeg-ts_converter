@@ -122,7 +122,7 @@ pub fn section_card(
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new(title)
-                    .font(font_semibold(FONT_SECTION_TITLE))
+                    .font(font_medium(FONT_SECTION_TITLE))
                     .color(TEXT_PRIMARY),
             );
             ui.with_layout(Layout::right_to_left(Align::Center), header_right);
@@ -158,7 +158,7 @@ pub fn collapsible_card(
             let title_resp = ui.add(
                 egui::Label::new(
                     RichText::new(title)
-                        .font(font_semibold(FONT_SECTION_TITLE))
+                        .font(font_medium(FONT_SECTION_TITLE))
                         .color(TEXT_PRIMARY),
                 )
                 .sense(Sense::click()),
@@ -205,11 +205,7 @@ pub fn status_badge(ui: &mut Ui, tone: SemanticTone, text: &str) -> Response {
         .corner_radius(CornerRadius::same(4))
         .inner_margin(Margin::symmetric(7, 2))
         .show(ui, |ui| {
-            ui.label(
-                RichText::new(text)
-                    .font(font_semibold(FONT_BADGE))
-                    .color(fg),
-            );
+            ui.label(RichText::new(text).font(font_regular(FONT_BADGE)).color(fg));
         })
         .response
 }
@@ -244,11 +240,7 @@ pub fn compact_strip(ui: &mut Ui, tone: SemanticTone, title: &str, detail: Optio
                 paint_tone_icon(ui.painter(), icon_rect.center(), 7.5, tone);
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 1.0;
-                    ui.label(
-                        RichText::new(title)
-                            .font(font_semibold(FONT_LABEL))
-                            .color(fg),
-                    );
+                    ui.label(RichText::new(title).font(font_medium(FONT_LABEL)).color(fg));
                     if let Some(d) = detail {
                         ui.label(RichText::new(d).size(FONT_HELPER).color(fg));
                     }
@@ -259,7 +251,7 @@ pub fn compact_strip(ui: &mut Ui, tone: SemanticTone, title: &str, detail: Optio
 
 pub fn primary_button(ui: &mut Ui, label: &str, enabled: bool) -> Response {
     ui.add_enabled_ui(enabled, |ui| {
-        let mut btn = egui::Button::new(RichText::new(label).font(font_semibold(FONT_BODY)).color(
+        let mut btn = egui::Button::new(RichText::new(label).font(font_regular(FONT_BODY)).color(
             if enabled {
                 Color32::WHITE
             } else {
@@ -382,9 +374,9 @@ pub fn segmented_encoder_button(
     }
 
     let font = if selected {
-        font_semibold(FONT_LABEL)
-    } else {
         font_regular(FONT_LABEL)
+    } else {
+        font_light(FONT_LABEL)
     };
     let galley = ui.fonts(|f| f.layout_no_wrap(label.to_owned(), font, text_col));
     let dot_r = 3.2_f32;
@@ -582,7 +574,7 @@ pub fn modern_checkbox(
 pub fn form_label(ui: &mut Ui, text: &str, tooltip: Option<&str>) {
     let resp = ui.label(
         RichText::new(text)
-            .font(font_semibold(FONT_LABEL))
+            .font(font_light(FONT_LABEL))
             .color(TEXT_SECONDARY),
     );
     if let Some(tip) = tooltip {
@@ -619,7 +611,7 @@ pub fn file_name_field(ui: &mut Ui, path: Option<&Path>, placeholder: &str, widt
             ui.set_min_height(CONTROL_HEIGHT - 12.0);
             let rich = if path.is_some() {
                 RichText::new(display)
-                    .font(font_semibold(FONT_LABEL))
+                    .font(font_regular(FONT_LABEL))
                     .color(col)
             } else {
                 RichText::new(display).size(FONT_LABEL).color(col)
@@ -675,7 +667,7 @@ pub fn compact_validation_row(
                     let lbl = ui.add(
                         egui::Label::new(
                             RichText::new(title)
-                                .font(font_semibold(FONT_LABEL))
+                                .font(font_light(FONT_LABEL))
                                 .color(TEXT_PRIMARY),
                         )
                         .sense(Sense::click()),
