@@ -1,3 +1,7 @@
+<p>
+  <img src="assets/branding/ts-rebuild-icon.png" alt="TS Rebuild logo" width="64" />
+</p>
+
 # TS Rebuild
 
 A lightweight, native Windows desktop application built in Rust (`egui`/`eframe`) for converting and repairing MPEG-TS (`.ts`, `.mts`, `.m2ts`) and `.mp4` recordings into editing-ready Constant Frame Rate (CFR) MP4 files.

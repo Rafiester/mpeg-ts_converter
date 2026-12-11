@@ -83,23 +83,33 @@ pub fn paint_tone_icon(painter: &egui::Painter, center: Pos2, radius: f32, tone:
     }
 }
 
-/// Minimal 28×28 vector brand badge (solid Atlassian blue square with white play glyph).
-pub fn app_icon_badge(ui: &mut Ui) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::hover());
-    let p = ui.painter();
-    p.rect_filled(rect, CornerRadius::same(6), PRIMARY);
-    let cx = rect.center().x + 1.0;
-    let cy = rect.center().y;
-    let tri = vec![
-        Pos2::new(cx - 4.5, cy - 5.5),
-        Pos2::new(cx - 4.5, cy + 5.5),
-        Pos2::new(cx + 5.5, cy),
-    ];
-    p.add(egui::Shape::convex_polygon(
-        tri,
-        Color32::WHITE,
-        Stroke::NONE,
-    ));
+/// Cached Frame Shift PNG brand logo (34 logical points, preserving aspect ratio & transparency).
+pub fn app_brand_logo(ui: &mut Ui, logo: Option<&egui::TextureHandle>) {
+    let target_h = 34.0_f32;
+    if let Some(tex) = logo {
+        let tex_sz = tex.size_vec2();
+        let aspect = if tex_sz.y > 0.0 {
+            tex_sz.x / tex_sz.y
+        } else {
+            1.0
+        };
+        let draw_sz = Vec2::new(target_h * aspect, target_h);
+        ui.add(
+            egui::Image::from_texture(tex)
+                .fit_to_exact_size(draw_sz)
+                .maintain_aspect_ratio(true),
+        );
+    } else {
+        let (rect, _) = ui.allocate_exact_size(Vec2::splat(target_h), Sense::hover());
+        let p = ui.painter();
+        p.rect_filled(rect, CornerRadius::same(7), BRAND_DEEP_NAVY);
+        p.rect_stroke(
+            rect,
+            CornerRadius::same(7),
+            Stroke::new(1.5_f32, BRAND_SOFT_BLUE),
+            StrokeKind::Inside,
+        );
+    }
 }
 
 pub fn card_frame() -> egui::Frame {

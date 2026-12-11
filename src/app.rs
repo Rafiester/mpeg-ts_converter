@@ -5,7 +5,7 @@ use crate::media::pipeline::{
     VerificationResults, WorkerEvent,
 };
 use crate::ui::components::{
-    app_icon_badge, collapsible_card, compact_strip, compact_toolbar_button,
+    app_brand_logo, collapsible_card, compact_strip, compact_toolbar_button,
     compact_validation_row, file_name_field, form_label, metadata_chip, modern_checkbox,
     modern_slider, paint_drop_overlay, primary_button, secondary_button, section_card,
     segmented_encoder_button, semantic_log_layout, status_badge, thin_progress_bar, SemanticTone,
@@ -111,10 +111,22 @@ pub struct App {
     worker_rx: Option<Receiver<WorkerEvent>>,
     cancel: Arc<AtomicBool>,
     close_pending: bool,
+    brand_logo: Option<egui::TextureHandle>,
 }
 
 impl App {
-    pub fn new() -> Self {
+    pub fn new(ctx: &egui::Context, icon_data: Option<&egui::IconData>) -> Self {
+        let brand_logo = icon_data.map(|icon| {
+            let color_image = egui::ColorImage::from_rgba_unmultiplied(
+                [icon.width as usize, icon.height as usize],
+                &icon.rgba,
+            );
+            ctx.load_texture(
+                "frame_shift_brand_logo",
+                color_image,
+                egui::TextureOptions::LINEAR,
+            )
+        });
         let tools = detect_tools(None, None);
         let encoder_support =
             tools
@@ -181,6 +193,7 @@ impl App {
             worker_rx: None,
             cancel: Arc::new(AtomicBool::new(false)),
             close_pending: false,
+            brand_logo,
         }
     }
 
@@ -675,23 +688,23 @@ impl App {
         }
     }
 
-    // ── Fixed Compact Top Header (52–58px) ───────────────────────────────────
+    // ── Fixed Compact Top Header (52–60px) ───────────────────────────────────
     fn render_top_header(&self, ctx: &egui::Context) {
         egui::TopBottomPanel::top("top_header_panel")
             .frame(
                 egui::Frame::new()
                     .fill(BG_SURFACE)
                     .stroke(Stroke::new(1.0_f32, BORDER))
-                    .inner_margin(Margin::symmetric(16, 10)),
+                    .inner_margin(Margin::symmetric(16, 9)),
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 12.0;
-                    app_icon_badge(ui);
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    app_brand_logo(ui, self.brand_logo.as_ref());
                     ui.label(
                         RichText::new("TS Rebuild")
                             .font(font_medium(FONT_APP_TITLE))
-                            .color(TEXT_PRIMARY),
+                            .color(BRAND_DEEP_NAVY),
                     );
                     ui.label(RichText::new("|").size(15.0).color(BORDER));
                     ui.label(

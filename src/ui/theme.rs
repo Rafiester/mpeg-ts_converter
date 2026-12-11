@@ -123,6 +123,7 @@ pub const FORM_ROW_GAP: f32 = 10.0;
 const POPPINS_LIGHT_BYTES: &[u8] = include_bytes!("../../assets/fonts/Poppins-Light.ttf");
 const POPPINS_REGULAR_BYTES: &[u8] = include_bytes!("../../assets/fonts/Poppins-Regular.ttf");
 const POPPINS_MEDIUM_BYTES: &[u8] = include_bytes!("../../assets/fonts/Poppins-Medium.ttf");
+pub const BRAND_ICON_PNG_BYTES: &[u8] = include_bytes!("../../assets/branding/ts-rebuild-icon.png");
 
 pub fn configure_fonts(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
