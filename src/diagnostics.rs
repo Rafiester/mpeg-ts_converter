@@ -129,6 +129,8 @@ pub struct Mp4TrackTableInfo {
     pub stco_chunk_count: Option<u32>,
     pub stsc_computed_samples: Option<u64>,
     pub stsc_entry_count: Option<u32>,
+    pub stts_total_samples: Option<u64>,
+    pub ctts_total_samples: Option<u64>,
     pub elst_entries: Vec<(u64, i64)>,
     pub mdhd_timescale: Option<u32>,
     pub mdhd_duration: Option<u64>,
@@ -977,7 +979,7 @@ fn scan_transport_stream(path: &Path) -> Option<TransportScanReport> {
 /// Reads only top-level box headers to locate `moov`, then extracts per-track
 /// `stsc`, `stsz`, `stco`/`co64`, `elst`, and `mdhd` values to identify exact
 /// sample-table mismatches (`wrong sample count`).
-fn scan_mp4_sample_tables(path: &Path) -> Vec<Mp4TrackTableInfo> {
+pub(crate) fn scan_mp4_sample_tables(path: &Path) -> Vec<Mp4TrackTableInfo> {
     use std::io::{Seek, SeekFrom};
     let Ok(mut file) = fs::File::open(path) else {
         return Vec::new();
@@ -1084,6 +1086,8 @@ fn parse_moov_children(moov: &[u8], tracks: &mut Vec<Mp4TrackTableInfo>) {
                 stco_chunk_count: None,
                 stsc_computed_samples: None,
                 stsc_entry_count: None,
+                stts_total_samples: None,
+                ctts_total_samples: None,
                 elst_entries: Vec::new(),
                 mdhd_timescale: None,
                 mdhd_duration: None,
@@ -1152,6 +1156,26 @@ fn parse_trak_recursive(data: &[u8], info: &mut Mp4TrackTableInfo, stsc_raw: &mu
             }
             b"stsz" => {
                 info.stsz_sample_count = read_u32_be(payload, 8);
+            }
+            b"stts" => {
+                let cnt = read_u32_be(payload, 4).unwrap_or(0) as usize;
+                let mut sum = 0_u64;
+                for i in 0..cnt.min(500_000) {
+                    if let Some(sc) = read_u32_be(payload, 8 + i * 8) {
+                        sum = sum.saturating_add(sc as u64);
+                    }
+                }
+                info.stts_total_samples = Some(sum);
+            }
+            b"ctts" => {
+                let cnt = read_u32_be(payload, 4).unwrap_or(0) as usize;
+                let mut sum = 0_u64;
+                for i in 0..cnt.min(500_000) {
+                    if let Some(sc) = read_u32_be(payload, 8 + i * 8) {
+                        sum = sum.saturating_add(sc as u64);
+                    }
+                }
+                info.ctts_total_samples = Some(sum);
             }
             b"stco" | b"co64" => {
                 info.stco_chunk_count = read_u32_be(payload, 4);
@@ -1371,6 +1395,8 @@ fn media_to_json(m: &MediaAnalysis) -> Value {
             "stco_chunk_count": t.stco_chunk_count,
             "stsc_entry_count": t.stsc_entry_count,
             "stsc_computed_samples": t.stsc_computed_samples,
+            "stts_total_samples": t.stts_total_samples,
+            "ctts_total_samples": t.ctts_total_samples,
             "sample_count_mismatch": match (t.stsc_computed_samples, t.stsz_sample_count) {
                 (Some(sc), Some(sz)) => Some(sc != sz as u64),
                 _ => None,
@@ -1632,9 +1658,11 @@ fn append_media_section(r: &mut String, title: &str, m: &MediaAnalysis) {
                 _ => String::new(),
             };
             r.push_str(&format!(
-                "  Track {}: stsz_samples={:?}, stco_chunks={:?}, stsc_entries={:?}, stsc_sum={:?}, elst={:?}{}\n",
+                "  Track {}: stsz={}, stts={:?}, ctts={:?}, stco_chunks={:?}, stsc_entries={:?}, stsc_sum={:?}, elst={:?}{}\n",
                 t.track_index,
-                t.stsz_sample_count,
+                t.stsz_sample_count.map(|x| x.to_string()).unwrap_or_else(|| "?".into()),
+                t.stts_total_samples,
+                t.ctts_total_samples,
                 t.stco_chunk_count,
                 t.stsc_entry_count,
                 t.stsc_computed_samples,

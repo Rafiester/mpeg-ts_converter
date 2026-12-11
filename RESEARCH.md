@@ -94,3 +94,20 @@ Inspecting the actual failing source file (`mov,mp4,m4a,3gp,3g2,mj2`) alongside 
   - **C (`-advanced_editlist 0`)**: Video `3880/3880`, Audio `5571/5571` (`5,704,704` PCM = `129.358 s`), boundary diff `-0.042 s`, **while retaining basic single-entry `elst` `time_offset` and AAC `initial_padding`** (`mov.c:5538–5545`).
 - **Evidence-Based Decision**: TS Rebuild now measures actual `nb_read_packets` vs declared `nb_frames` for Default vs `-advanced_editlist 0` whenever `wrong sample count` is detected on a MOV/MP4 input, applies `-advanced_editlist 0` only when measured to recover packets, logs before/after packet counts, and explicitly distinguishes `Source packets successfully recovered` vs `Source recovery incomplete` without suppressing FFmpeg's `wrong sample count` warning or modifying the source file.
 
+---
+
+## 7. Controlled Intermediate Container Recovery Experiment (MKV / MP4 Remux vs. Direct Rebuild)
+
+To evaluate whether a lossless intermediate container recovery stage (`ffmpeg -c copy` to `.mkv` or `.mp4`) provides any measurable improvement over direct re-encoding on malformed MP4 sources (`stsc_sum=3881 != stsz=3880` on Track 0; `stts=3880`, `ctts=3880` consistent), all three paths were benchmarked against the same source file:
+
+| Pipeline Path | Source-Open Error | Intermediate Open | Final Output V / A Duration | Decoded V Frames / A PCM Samples (48 kHz) | Final Output Decode-to-Null |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **Direct Rebuild** | `wrong sample count` (source-only) | N/A | `129.400000 s` / `129.358375 s` | `3882` / `6,209,202` (`129.358375 s`) | Clean (0 errors, no `wrong sample count`) |
+| **Intermediate MKV (`-c copy`) → Rebuild** | `wrong sample count` (during remux) | Clean (`3880` V / `5571` A) | `129.400000 s` / `129.358375 s` | `3882` / `6,209,202` (`129.358375 s`) | Clean (0 errors) |
+| **Intermediate MP4 (`-c copy`) → Rebuild** | `wrong sample count` + `aac bitstream error` | Clean (`3880` V / `5571` A) | `129.400000 s` / `129.358375 s` | `3882` / `6,209,202` (`129.358375 s`) | Clean (0 errors) |
+
+### Decision
+- **Direct conversion retained (no intermediate remux stage added)**: Because FFmpeg's stream-copy remuxer invokes the exact same `libavformat/mov.c` demuxer, an intermediate MKV or MP4 remux recovers **zero** additional video frames (`3882` vs `3882`) and **zero** additional decoded audio samples (`6,209,202` vs `6,209,202`), while adding temporary disk I/O, extra latency on multi-hour recordings, and minor artifacts (MKV 1 ms timestamp quantization; MP4 stream-copy `aac bitstream error`).
+- **Source-only defect reported explicitly**: Whenever `wrong sample count` occurs on a MOV/MP4 input, TS Rebuild's pure-Rust `moov` inspector (`scan_mp4_sample_tables`) automatically identifies the exact failing track and `stsc`/`stsz`/`stts`/`ctts` counts in `Source container integrity` so source corruption is clearly distinguished from clean output integrity.
+
+

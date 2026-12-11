@@ -1,7 +1,7 @@
 use crate::diagnostics::{
     analyze_media, build_timestamp_analysis_json, capture_versions, create_diagnostic_dir,
     format_command_file, format_summary, format_sync_report, probe_decoded_audio_samples,
-    probe_packets, write_packets_csv, MediaAnalysis,
+    probe_packets, scan_mp4_sample_tables, write_packets_csv, MediaAnalysis,
 };
 use serde_json::Value;
 use std::{
@@ -768,7 +768,32 @@ pub fn rebuild(
         "Not individually packet-counted (no sample-index error detected)".to_owned();
 
     let source_container_integrity = if has_wrong_sample_count {
-        format!("Malformed sample index ('wrong sample count' reported by {input_format} demuxer)")
+        let table_detail = if is_mov_mp4 {
+            let tables = scan_mp4_sample_tables(&job.input);
+            let mismatches: Vec<String> = tables
+                .iter()
+                .filter_map(|t| {
+                    let sc = t.stsc_computed_samples?;
+                    let sz = t.stsz_sample_count? as u64;
+                    (sc != sz).then(|| {
+                        format!(
+                            "Track {}: stsc_sum={} != stsz={} (stts={:?}, ctts={:?})",
+                            t.track_index, sc, sz, t.stts_total_samples, t.ctts_total_samples
+                        )
+                    })
+                })
+                .collect();
+            if mismatches.is_empty() {
+                String::new()
+            } else {
+                format!(" [{}]", mismatches.join("; "))
+            }
+        } else {
+            String::new()
+        };
+        format!(
+            "Malformed source sample index ('wrong sample count'{table_detail}; source-only — direct rebuild retained)"
+        )
     } else if !probe_stderr.trim().is_empty() {
         format!(
             "Demuxer warnings reported ({} line(s))",
