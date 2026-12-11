@@ -1,8 +1,9 @@
 use crate::pipeline::{format_clock, hidden_command, parse_fps, wait_cancel, Job};
 use serde_json::{json, Value};
 use std::{
+    collections::HashMap,
     env, fs,
-    io::{Read, Write},
+    io::{BufReader, Read, Write},
     path::{Path, PathBuf},
     process::Stdio,
     sync::atomic::AtomicBool,
@@ -11,6 +12,30 @@ use std::{
 };
 
 const MPEGTS_WRAP_THRESHOLD_SECS: f64 = 80_000.0; // 2^33 / 90000 ≈ 95443.718 s
+const MPEGTS_33BIT_MOD: i64 = 1_i64 << 33; // 8,589,934,592 (90 kHz)
+
+#[derive(Clone, Debug)]
+pub struct TransportScanReport {
+    pub packet_size: usize,
+    pub total_packets: u64,
+    pub tei_error_packets: u64,
+    pub cc_error_events: u64,
+    pub estimated_missing_ts_packets: u64,
+    pub pcr_count: u64,
+    pub pcr_discontinuity_flags: u64,
+    pub pcr_jump_events: u64,
+    pub pcr_wraparound_events: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct AvSyncStats {
+    pub sample_count: usize,
+    pub mean_ms: f64,
+    pub min_ms: f64,
+    pub max_ms: f64,
+    pub std_ms: f64,
+    pub exceed_45ms_count: usize,
+}
 
 #[derive(Clone, Debug)]
 pub struct PacketRecord {
@@ -69,6 +94,7 @@ pub struct StreamTimeline {
     pub effective_end: Option<f64>,
     pub effective_duration: Option<f64>,
     pub total_packet_duration_sum: f64,
+    pub median_pts_delta_secs: Option<f64>,
     pub estimated_missing_intervals_count: usize,
     pub estimated_missing_duration_secs: f64,
 }
@@ -100,6 +126,8 @@ pub struct MediaAnalysis {
     pub final_av_boundary_diff: Option<f64>,
     /// Sign convention: Video_effective_duration - Audio_effective_duration
     pub effective_duration_diff_v_minus_a: Option<f64>,
+    pub av_sync_stats: Option<AvSyncStats>,
+    pub transport_scan: Option<TransportScanReport>,
     pub checkpoints: Vec<CheckpointRow>,
 }
 
@@ -390,6 +418,8 @@ pub fn analyze_media(path: &Path, meta: &Value, packets: &[PacketRecord]) -> Med
         _ => None,
     };
 
+    let av_sync_stats = compute_av_sync_stats(&v_packets, &a_packets);
+    let transport_scan = scan_transport_stream(path);
     let checkpoints = compute_checkpoints(video.as_ref(), audio.as_ref(), &v_packets, &a_packets);
 
     MediaAnalysis {
@@ -402,6 +432,8 @@ pub fn analyze_media(path: &Path, meta: &Value, packets: &[PacketRecord]) -> Med
         initial_av_offset,
         final_av_boundary_diff,
         effective_duration_diff_v_minus_a,
+        av_sync_stats,
+        transport_scan,
         checkpoints,
     }
 }
@@ -542,8 +574,22 @@ fn analyze_stream(meta: &Value, packets: &[&PacketRecord], is_video: bool) -> St
         _ => None,
     };
 
+    // Median positive PTS delta (presentation order) for adaptive gap detection
+    let mut pos_deltas: Vec<f64> = pres_packets
+        .windows(2)
+        .map(|w| w[1].0 - w[0].0)
+        .filter(|d| *d > 0.0001 && *d < 5.0)
+        .collect();
+    pos_deltas.sort_by(f64::total_cmp);
+    let median_pts_delta_secs = if pos_deltas.is_empty() {
+        None
+    } else {
+        Some(pos_deltas[pos_deltas.len() / 2])
+    };
+    let cadence = median_pts_delta_secs.unwrap_or(expected_step);
+
     // Estimate missing intervals in presentation order
-    let gap_threshold = (expected_step * 1.75).max(0.050);
+    let gap_threshold = (cadence * 1.75).max(0.050);
     let mut estimated_missing_intervals_count = 0usize;
     let mut estimated_missing_duration_secs = 0.0_f64;
     for pair in pres_packets.windows(2) {
@@ -590,9 +636,199 @@ fn analyze_stream(meta: &Value, packets: &[&PacketRecord], is_video: bool) -> St
         effective_end,
         effective_duration,
         total_packet_duration_sum,
+        median_pts_delta_secs,
         estimated_missing_intervals_count,
         estimated_missing_duration_secs,
     }
+}
+
+fn compute_av_sync_stats(
+    v_packets: &[&PacketRecord],
+    a_packets: &[&PacketRecord],
+) -> Option<AvSyncStats> {
+    let mut v_pts: Vec<f64> = v_packets.iter().filter_map(|p| p.pts_time).collect();
+    let mut a_pts: Vec<f64> = a_packets
+        .iter()
+        .filter(|p| !p.flags.contains('D'))
+        .filter_map(|p| p.pts_time)
+        .collect();
+    if v_pts.is_empty() || a_pts.is_empty() {
+        return None;
+    }
+    v_pts.sort_by(f64::total_cmp);
+    a_pts.sort_by(f64::total_cmp);
+
+    let mut deltas_ms = Vec::with_capacity(v_pts.len());
+    for vp in &v_pts {
+        if let Some(ap) = nearest_time(&a_pts, *vp) {
+            deltas_ms.push((ap - *vp) * 1000.0);
+        }
+    }
+    if deltas_ms.is_empty() {
+        return None;
+    }
+
+    let n = deltas_ms.len() as f64;
+    let mean_ms = deltas_ms.iter().sum::<f64>() / n;
+    let min_ms = deltas_ms.iter().copied().fold(f64::INFINITY, f64::min);
+    let max_ms = deltas_ms.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let var = deltas_ms.iter().map(|d| (d - mean_ms).powi(2)).sum::<f64>() / n;
+    let exceed_45ms_count = deltas_ms.iter().filter(|d| d.abs() > 45.0).count();
+
+    Some(AvSyncStats {
+        sample_count: deltas_ms.len(),
+        mean_ms,
+        min_ms,
+        max_ms,
+        std_ms: var.sqrt(),
+        exceed_45ms_count,
+    })
+}
+
+/// Lightweight 188/192-byte MPEG-TS transport-layer scanner for diagnostics.
+/// Checks TEI errors, per-PID continuity counter (CC) gaps, PCR discontinuity
+/// flags, PCR jumps (> 1s), and 33-bit PCR base wraparounds.
+fn scan_transport_stream(path: &Path) -> Option<TransportScanReport> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    if !matches!(ext.as_str(), "ts" | "mts" | "m2ts") {
+        return None;
+    }
+    let file = fs::File::open(path).ok()?;
+    let mut reader = BufReader::with_capacity(256 * 1024, file);
+    let mut probe = [0u8; 4096];
+    let n = reader.read(&mut probe).ok()?;
+    if n < 188 * 3 {
+        return None;
+    }
+
+    let (packet_size, header_offset) = if (0..3).all(|i| probe[i * 188] == 0x47) {
+        (188usize, 0usize)
+    } else if n >= 192 * 3 && (0..3).all(|i| probe[i * 192 + 4] == 0x47) {
+        (192usize, 4usize)
+    } else {
+        return None;
+    };
+
+    drop(reader);
+    let file = fs::File::open(path).ok()?;
+    let mut reader = BufReader::with_capacity(512 * 1024, file);
+
+    let mut total_packets = 0_u64;
+    let mut tei_error_packets = 0_u64;
+    let mut cc_error_events = 0_u64;
+    let mut estimated_missing_ts_packets = 0_u64;
+    let mut pcr_count = 0_u64;
+    let mut pcr_discontinuity_flags = 0_u64;
+    let mut pcr_jump_events = 0_u64;
+    let mut pcr_wraparound_events = 0_u64;
+
+    // pid -> (last_cc, last_pcr_base_90k)
+    let mut pid_state: HashMap<u16, (Option<u8>, Option<i64>)> = HashMap::new();
+    let mut pkt_buf = vec![0u8; packet_size * 1024];
+    let mut rem = 0usize;
+
+    loop {
+        let got = reader.read(&mut pkt_buf[rem..]).ok()?;
+        if got == 0 {
+            break;
+        }
+        let avail = rem + got;
+        let full = (avail / packet_size) * packet_size;
+
+        for chunk in pkt_buf[..full].chunks_exact(packet_size) {
+            let p = &chunk[header_offset..header_offset + 188];
+            if p[0] != 0x47 {
+                continue;
+            }
+            total_packets += 1;
+            let tei = (p[1] & 0x80) != 0;
+            if tei {
+                tei_error_packets += 1;
+                continue;
+            }
+            let pid = (((p[1] & 0x1F) as u16) << 8) | (p[2] as u16);
+            if pid == 0x1FFF {
+                continue; // Null PID
+            }
+
+            let afc = (p[3] >> 4) & 0x03;
+            let has_adaptation = (afc & 0x02) != 0;
+            let has_payload = (afc & 0x01) != 0;
+            let cc = p[3] & 0x0F;
+
+            let mut discont_flag = false;
+            let mut pcr_base: Option<i64> = None;
+
+            if has_adaptation {
+                let af_len = p[4] as usize;
+                if af_len >= 1 && 5 + af_len <= 188 {
+                    let flags = p[5];
+                    discont_flag = (flags & 0x80) != 0;
+                    if discont_flag {
+                        pcr_discontinuity_flags += 1;
+                    }
+                    let has_pcr = (flags & 0x10) != 0;
+                    if has_pcr && af_len >= 7 && !(p[5..11].iter().all(|&b| b == 0xFF)) {
+                        let base = ((p[6] as i64) << 25)
+                            | ((p[7] as i64) << 17)
+                            | ((p[8] as i64) << 9)
+                            | ((p[9] as i64) << 1)
+                            | ((p[10] as i64) >> 7);
+                        pcr_base = Some(base);
+                        pcr_count += 1;
+                    }
+                }
+            }
+
+            let entry = pid_state.entry(pid).or_insert((None, None));
+            if has_payload {
+                if let Some(prev_cc) = entry.0 {
+                    if !discont_flag {
+                        let expected = (prev_cc + 1) & 0x0F;
+                        if cc != expected && cc != prev_cc {
+                            cc_error_events += 1;
+                            let missing = if cc <= prev_cc {
+                                16 + cc - prev_cc - 1
+                            } else {
+                                cc - prev_cc - 1
+                            };
+                            estimated_missing_ts_packets += missing as u64;
+                        }
+                    }
+                }
+                entry.0 = Some(cc);
+            }
+
+            if let Some(cur_pcr) = pcr_base {
+                if let Some(prev_pcr) = entry.1 {
+                    let raw_diff = cur_pcr - prev_pcr;
+                    if raw_diff < -(MPEGTS_33BIT_MOD / 2) {
+                        pcr_wraparound_events += 1;
+                    } else if !discont_flag && raw_diff.abs() > 90_000 {
+                        pcr_jump_events += 1;
+                    }
+                }
+                entry.1 = Some(cur_pcr);
+            }
+        }
+
+        rem = avail - full;
+        if rem > 0 {
+            pkt_buf.copy_within(full..avail, 0);
+        }
+    }
+
+    Some(TransportScanReport {
+        packet_size,
+        total_packets,
+        tei_error_packets,
+        cc_error_events,
+        estimated_missing_ts_packets,
+        pcr_count,
+        pcr_discontinuity_flags,
+        pcr_jump_events,
+        pcr_wraparound_events,
+    })
 }
 
 fn compute_checkpoints(
@@ -762,6 +998,25 @@ fn media_to_json(m: &MediaAnalysis) -> Value {
         "initial_av_offset": m.initial_av_offset,
         "final_av_boundary_diff": m.final_av_boundary_diff,
         "effective_duration_diff_v_minus_a": m.effective_duration_diff_v_minus_a,
+        "av_sync_stats": m.av_sync_stats.as_ref().map(|s| json!({
+            "sample_count": s.sample_count,
+            "mean_ms": s.mean_ms,
+            "min_ms": s.min_ms,
+            "max_ms": s.max_ms,
+            "std_ms": s.std_ms,
+            "exceed_45ms_count": s.exceed_45ms_count,
+        })),
+        "transport_scan": m.transport_scan.as_ref().map(|t| json!({
+            "packet_size": t.packet_size,
+            "total_packets": t.total_packets,
+            "tei_error_packets": t.tei_error_packets,
+            "cc_error_events": t.cc_error_events,
+            "estimated_missing_ts_packets": t.estimated_missing_ts_packets,
+            "pcr_count": t.pcr_count,
+            "pcr_discontinuity_flags": t.pcr_discontinuity_flags,
+            "pcr_jump_events": t.pcr_jump_events,
+            "pcr_wraparound_events": t.pcr_wraparound_events,
+        })),
         "video": m.video.as_ref().map(stream_to_json),
         "audio": m.audio.as_ref().map(stream_to_json),
         "checkpoints": m.checkpoints.iter().map(|c| json!({
@@ -813,6 +1068,7 @@ fn stream_to_json(s: &StreamTimeline) -> Value {
         "effective_end": s.effective_end,
         "effective_duration": s.effective_duration,
         "total_packet_duration_sum": s.total_packet_duration_sum,
+        "median_pts_delta_secs": s.median_pts_delta_secs,
         "estimated_missing_intervals_count": s.estimated_missing_intervals_count,
         "estimated_missing_duration_secs": s.estimated_missing_duration_secs,
     })
@@ -971,6 +1227,28 @@ fn append_media_section(r: &mut String, title: &str, m: &MediaAnalysis) {
         v.map(|s| s.estimated_missing_intervals_count).unwrap_or(0),
         v.map(|s| s.estimated_missing_duration_secs).unwrap_or(0.0),
     ));
+
+    if let Some(ts) = &m.transport_scan {
+        r.push_str(&format!(
+            "\nMPEG-TS Transport Scan ({}-byte packets): total={}, TEI_errors={}, CC_errors={} (~{} missing TS pkts), PCRs={}, PCR_discont_flags={}, PCR_jumps(>1s)={}, PCR_wraparounds={}\n",
+            ts.packet_size,
+            ts.total_packets,
+            ts.tei_error_packets,
+            ts.cc_error_events,
+            ts.estimated_missing_ts_packets,
+            ts.pcr_count,
+            ts.pcr_discontinuity_flags,
+            ts.pcr_jump_events,
+            ts.pcr_wraparound_events,
+        ));
+    }
+
+    if let Some(st) = &m.av_sync_stats {
+        r.push_str(&format!(
+            "Per-Frame A/V PTS Offset Stats (n={}): mean={:+.2} ms, min={:+.2} ms, max={:+.2} ms, std={:.2} ms, >45ms_count={}\n",
+            st.sample_count, st.mean_ms, st.min_ms, st.max_ms, st.std_ms, st.exceed_45ms_count,
+        ));
+    }
 
     if !m.checkpoints.is_empty() {
         r.push_str("\nCheckpoints (Presentation Timeline & Coverage):\n");

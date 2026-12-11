@@ -404,13 +404,14 @@ fn build_atempo_chain(mut speed: f64) -> String {
 /// anchors audio to that shared `0.000s` origin (padding initial silence if audio starts
 /// later than video), matching video's `fps=<rate>:start_time=0`.
 ///
-/// When `audio_sync` is enabled, `min_comp=0.010` avoids micro-resampling on sub-10ms
-/// MPEG-TS PTS jitter while `min_hard_comp=0.100` cleanly silence-pads/trims gaps >= 100ms.
+/// When `audio_sync` is enabled, `min_comp=0.020` (matching HandBrake's 20 ms audio
+/// jitter floor) avoids micro-resampling on normal MPEG-TS PTS jitter while
+/// `min_hard_comp=0.100` cleanly silence-pads/trims genuine missing intervals >= 100 ms.
 fn build_audio_filter(speed: f64, audio_sync: bool, preserve_pitch: bool) -> String {
     let mut filters = Vec::new();
     if audio_sync {
         filters.push(
-            "aresample=48000:async=1000:min_comp=0.010:min_hard_comp=0.100:first_pts=0".to_owned(),
+            "aresample=48000:async=1000:min_comp=0.020:min_hard_comp=0.100:first_pts=0".to_owned(),
         );
     } else {
         filters.push("aresample=48000:first_pts=0".to_owned());
@@ -537,7 +538,7 @@ fn build_ffmpeg_args(
         "-g".into(),
         gop,
         "-video_track_timescale".into(),
-        "60000".into(),
+        "120000".into(),
         "-movflags".into(),
         "+faststart".into(),
         "-f".into(),
